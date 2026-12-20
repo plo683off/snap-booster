@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<title>Snap Booster — générateur</title>
+<title>Snap → MyAI Bot v1.1 — générateur</title>
 <style>
   body { font: 14px/1.5 system-ui, sans-serif; background: #111; color: #eee; padding: 24px; max-width: 720px; margin: 0 auto; }
   h2 { margin: 0 0 6px; color: #fffc00; font-size: 18px; }
@@ -17,17 +17,17 @@
 </style>
 </head>
 <body>
-<h2>Snap Booster — dossier complet</h2>
-<p class="sub">L'archive contient les 7 fichiers de l'extension, prêts à charger dans Chrome.</p>
+<h2>Snap → MyAI Bot v1.1 — dossier complet</h2>
+<p class="sub">Capture automatique via chrome.debugger (CDP). L'archive contient les 7 fichiers de l'extension.</p>
 
-<button id="dl">Télécharger snap-booster.zip</button>
+<button id="dl">Télécharger snap-my-ai-bot.zip</button>
 <button id="open" class="sec">Ouvrir dans un nouvel onglet</button>
 
 <div id="status"></div>
 
 <details>
   <summary>Le téléchargement est bloqué ? Copie les fichiers à la main</summary>
-  <p style="font-size:12px;color:#999">Crée un dossier <code>snap-booster</code>, puis pour chaque fichier : nouveau fichier texte avec le nom exact, colle le contenu, enregistre.</p>
+  <p style="font-size:12px;color:#999">Crée un dossier <code>snap-my-ai-bot</code>, puis pour chaque fichier : nouveau fichier texte avec le nom exact, colle le contenu, enregistre.</p>
   <div id="manual"></div>
 </details>
 
@@ -37,14 +37,17 @@ const FILES = {};
 
 FILES['manifest.json'] = `{
   "manifest_version": 3,
-  "name": "Snap Booster",
+  "name": "Snap → MyAI Bot",
   "version": "1.1.0",
-  "description": "Automatise l'envoi de snaps sur Snapchat Web pour faire grimper le score.",
-  "permissions": ["storage", "activeTab", "tabs"],
+  "description": "Envoie tes Snaps automatiquement (capture via CDP).",
+  "permissions": ["storage", "tabs", "activeTab", "debugger"],
   "host_permissions": ["https://web.snapchat.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Snap Booster"
+    "default_title": "Snap → MyAI Bot"
   },
   "content_scripts": [
     {
@@ -56,278 +59,369 @@ FILES['manifest.json'] = `{
 }
 `;
 
-FILES['content.js'] = `/* Snap Booster - content script */
-(() => {
-  if (window.__snapBooster) return;
-  window.__snapBooster = true;
+FILES['background.js'] = `// Background service worker — gere les clics CDP (events "trusted")
 
-  const SEL = {
-    cameraBtn: ['button[aria-label="Camera"]', '[aria-label*="camera" i]', '[data-testid*="camera" i]'],
-    shutter: ['[aria-label*="capture" i]', '[aria-label*="take a snap" i]', '[data-testid*="shutter" i]', '[data-testid*="capture" i]'],
-    sendTo: ['[aria-label*="send to" i]', '[data-testid*="send-to" i]'],
-    search: ['input[placeholder*="search" i]', 'input[type="search"]', 'input[role="searchbox"]', '[contenteditable="true"][role="textbox"]', 'input'],
-    sendBtn: ['button[aria-label="Send"]', '[data-testid*="send-button" i]'],
-    close: ['[aria-label*="close" i]', '[data-testid*="close" i]']
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg.type === 'CDP_ATTACH') {
+    attachDebugger(sender.tab.id)
+      .then(reply)
+      .catch(e => reply({ error: e.message }));
+    return true;
+  }
+  if (msg.type === 'CDP_DETACH') {
+    detachDebugger(sender.tab.id)
+      .then(reply)
+      .catch(e => reply({ error: e.message }));
+    return true;
+  }
+  if (msg.type === 'CDP_CLICK') {
+    cdpClick(sender.tab.id, msg.x, msg.y)
+      .then(reply)
+      .catch(e => reply({ error: e.message }));
+    return true;
+  }
+});
+
+function attachDebugger(tabId) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.attach({ tabId }, '1.3', () => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else {
+        resolve({ ok: true });
+      }
+    });
+  });
+}
+
+function detachDebugger(tabId) {
+  return new Promise((resolve) => {
+    chrome.debugger.detach({ tabId }, () => {
+      resolve({ ok: true });
+    });
+  });
+}
+
+async function cdpClick(tabId, x, y) {
+  await sendCommand(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x, y, button: 'none', buttons: 0
+  });
+  await sleep(30);
+  await sendCommand(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1
+  });
+  await sleep(60);
+  await sendCommand(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1
+  });
+  return { ok: true };
+}
+
+function sendCommand(tabId, method, params) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.sendCommand({ tabId }, method, params, (result) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+      } else {
+        resolve(result);
+      }
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+`;
+
+FILES['content.js'] = `// Snap → MyAI Bot - Content Script v1.1
+// Capture automatique via CDP (chrome.debugger → Input.dispatchMouseEvent).
+// Les events CDP sont "trusted" → Snapchat les accepte.
+
+(() => {
+  if (window.__snapMyAIBot) return;
+  window.__snapMyAIBot = true;
+
+  const DEFAULT_SEL = {
+    sendToBtn:       'button.fGS78.eKaL7.Bnaur',
+    downloadBtn:     'button[title="Telecharger votre Snap"], button[title="Télécharger votre Snap"]',
+    closePreviewBtn: 'button.xHw7V.T0LP0.STlkX',
+    friendItem:      'li'
   };
 
-  const state = { running: false, stop: false, sent: 0, target: 0, errors: 0, log: [], cfg: null, rr: 0, picking: null };
+  const state = {
+    running: false,
+    stop: false,
+    sent: 0,
+    target: 0,
+    errors: 0,
+    log: [],
+    cfg: null,
+    sel: DEFAULT_SEL,
+    cdpReady: false
+  };
 
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const rand = (a, b) => Math.floor(a + Math.random() * (b - a));
-  const toArr = v => (Array.isArray(v) ? v : typeof v === 'string' && v.trim() ? [v.trim()] : []);
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const rand = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
 
   function log(msg, isErr) {
     state.log.push({ t: Date.now(), msg, isErr: !!isErr });
-    if (state.log.length > 150) state.log.shift();
+    if (state.log.length > 200) state.log.shift();
+    console.log('[SnapBot] ' + msg);
   }
 
-  function isVisible(el) {
-    if (!el || !el.getBoundingClientRect) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) return false;
-    const s = getComputedStyle(el);
-    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  function el(sel) {
+    try { return document.querySelector(sel); } catch (e) { return null; }
   }
+  function findSendToBtn()    { return el(state.sel.sendToBtn); }
+  function findDownloadBtn()  { return el(state.sel.downloadBtn); }
+  function findClosePreview() { return el(state.sel.closePreviewBtn); }
 
-  function findAnySync(selList) {
-    for (const s of toArr(selList)) {
+  function findCaptureButton() {
+    const labelSelectors = [
+      'button[aria-label*="Take a Snap" i]',
+      'button[aria-label*="Take Snap" i]',
+      'button[aria-label*="Prendre" i]',
+      'button[aria-label*="Capture" i]',
+      'button[aria-label*="Shutter" i]',
+      'button[aria-label*="Take photo" i]',
+      'button[aria-label*="Prendre une photo" i]'
+    ];
+    for (const s of labelSelectors) {
       try {
-        const el = [...document.querySelectorAll(s)].find(isVisible);
-        if (el) return el;
+        const b = document.querySelector(s);
+        if (b) {
+          const r = b.getBoundingClientRect();
+          if (r.width > 20 && r.height > 20) return b;
+        }
       } catch (e) {}
+    }
+    const w = window.innerWidth, h = window.innerHeight;
+    const candidates = [...document.querySelectorAll('button, [role="button"]')].filter(b => {
+      const r = b.getBoundingClientRect();
+      if (r.width < 30 || r.width > 90) return false;
+      if (Math.abs(r.width - r.height) > 20) return false;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (Math.abs(cx - w / 2) > w * 0.15) return false;
+      if (cy < h * 0.7) return false;
+      return true;
+    });
+    candidates.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return rb.width - ra.width;
+    });
+    return candidates[0] || null;
+  }
+
+  function cdpAttach() {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'CDP_ATTACH' }, (resp) => {
+        if (chrome.runtime.lastError) resolve({ error: chrome.runtime.lastError.message });
+        else resolve(resp || { error: 'no response' });
+      });
+    });
+  }
+  function cdpDetach() {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'CDP_DETACH' }, (resp) => {
+        if (chrome.runtime.lastError) resolve({ error: chrome.runtime.lastError.message });
+        else resolve(resp || { ok: true });
+      });
+    });
+  }
+  function cdpClick(x, y) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'CDP_CLICK', x, y }, (resp) => {
+        if (chrome.runtime.lastError) resolve({ error: chrome.runtime.lastError.message });
+        else resolve(resp || { error: 'no response' });
+      });
+    });
+  }
+
+  function findMyAIItem(name) {
+    const target = (name || 'My Ai').toLowerCase().trim();
+    const items = document.querySelectorAll(state.sel.friendItem);
+    for (const li of items) {
+      const txt = (li.textContent || '').trim().toLowerCase();
+      if (txt === target) return li;
+      if (txt.startsWith(target) && !/[a-z0-9]/.test(txt[target.length] || '')) return li;
     }
     return null;
   }
 
-  function findByText(text, exact = true, scope = document) {
-    const target = text.toLowerCase();
-    const hits = [];
-    for (const el of scope.querySelectorAll('button,[role="button"],div,span,a,li')) {
-      if (!isVisible(el)) continue;
-      const t = (el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      if (!t) continue;
-      if (exact ? t === target : t.startsWith(target)) hits.push(el);
+  function findFinalSendButton() {
+    const btns = document.querySelectorAll('button');
+    for (const b of btns) {
+      const t = (b.textContent || '').trim();
+      if (/^envoyer$/i.test(t) || /^envoyer\\s*\\(\\d+\\)$/i.test(t)) return b;
     }
-    hits.sort((a, b) => a.textContent.length - b.textContent.length);
-    return hits[0] || null;
+    return null;
   }
 
-  async function waitFor(selList, text, timeout, scope) {
+  function click(element) {
+    if (!element) return;
+    const r = element.getBoundingClientRect();
+    const base = {
+      bubbles: true, cancelable: true, view: window,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2
+    };
+    try {
+      element.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      element.dispatchEvent(new MouseEvent('mousedown', base));
+      element.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      element.dispatchEvent(new MouseEvent('mouseup', base));
+    } catch (e) {}
+    if (typeof element.click === 'function') {
+      try { element.click(); } catch (e) {}
+    }
+  }
+
+  async function waitFor(fn, timeout) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
       if (state.stop) return null;
-      const el = findAnySync(selList) || (text ? findByText(text, true, scope || document) : null);
-      if (el) return el;
-      await sleep(100);
+      const found = fn();
+      if (found) return found;
+      await sleep(200);
     }
     return null;
   }
 
-  function click(el) {
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    const base = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-    try {
-      el.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerId: 1, isPrimary: true }));
-      el.dispatchEvent(new MouseEvent('mousedown', base));
-      el.dispatchEvent(new PointerEvent('pointerup', { ...base, pointerId: 1, isPrimary: true }));
-      el.dispatchEvent(new MouseEvent('mouseup', base));
-    } catch (e) {}
-    if (typeof el.click === 'function') { try { el.click(); } catch (e) {} }
-    else el.dispatchEvent(new MouseEvent('click', base));
-  }
-
-  function esc() {
-    for (const type of ['keydown', 'keyup']) {
-      document.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+  async function waitForGone(fn, timeout) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      if (state.stop) return true;
+      if (!fn()) return true;
+      await sleep(200);
     }
-  }
-
-  async function setInput(el, value) {
-    el.focus();
-    if (el.isContentEditable) {
-      el.textContent = value;
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
-    } else {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(el, value);
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-  }
-
-  function panelAround(input) {
-    let cur = input.parentElement;
-    for (let i = 0; i < 8 && cur && cur !== document.body; i++) {
-      if (cur.querySelectorAll('div,li,[role="button"]').length > 4) return cur;
-      cur = cur.parentElement;
-    }
-    return document;
-  }
-
-  function nextRecipient(cfg) {
-    const list = cfg.recipients.filter(Boolean);
-    if (!list.length) return '';
-    const n = list[state.rr % list.length];
-    state.rr++;
-    return n;
-  }
-
-  async function cleanup() {
-    const close = findAnySync(state.cfg.sel.close);
-    if (close) click(close);
-    esc(); await sleep(80); esc(); await sleep(80);
+    return false;
   }
 
   async function sendOne() {
     const cfg = state.cfg;
-    await cleanup();
-    if (state.stop) return;
+    const target = cfg.target || 'My Ai';
+    const stepDelay = cfg.stepDelay || [800, 2000];
 
-    const cam = await waitFor(cfg.sel.cameraBtn, null, 4000);
-    if (!cam) throw new Error('bouton caméra introuvable');
-    click(cam);
+    const captureBtn = findCaptureButton();
+    if (captureBtn && state.cdpReady) {
+      const r = captureBtn.getBoundingClientRect();
+      const cx = Math.round(r.left + r.width / 2);
+      const cy = Math.round(r.top + r.height / 2);
+      log('CDP click capture à (' + cx + ',' + cy + ')');
+      const res = await cdpClick(cx, cy);
+      if (res.error) log('CDP click erreur: ' + res.error, true);
+    } else if (captureBtn && !state.cdpReady) {
+      log('CDP pas prêt → clic manuel requis');
+    } else {
+      log('Bouton capture introuvable → clic manuel requis');
+    }
+
+    log("Attente de l'aperçu...");
+    let preview = await waitFor(findDownloadBtn, 3000);
+    if (!preview) {
+      log('CDP n\\'a pas déclenché la capture. Clique MANUELLEMENT sur le bouton rond.');
+      preview = await waitFor(findDownloadBtn, cfg.captureTimeout || 15 * 60 * 1000);
+      if (!preview) throw new Error('Timeout capture');
+    }
+    log('Aperçu détecté');
     await sleep(300);
-    if (state.stop) return;
 
-    const shutter = await waitFor(cfg.sel.shutter, null, 6000);
-    if (!shutter) throw new Error('bouton capture introuvable');
-    click(shutter);
-    await sleep(260);
-    if (state.stop) return;
-
-    const sendTo = await waitFor(cfg.sel.sendTo, 'Send To', 6000);
-    if (!sendTo) throw new Error('bouton "Send To" introuvable');
+    const sendTo = await waitFor(findSendToBtn, 5000);
+    if (!sendTo) throw new Error('"Envoyer à" introuvable');
     click(sendTo);
-    await sleep(260);
+    log('→ Envoyer à');
+    await sleep(rand(stepDelay[0], stepDelay[1]));
 
-    const input = await waitFor(cfg.sel.search, null, 4000);
-    if (!input) throw new Error('champ de recherche introuvable');
+    const myai = await waitFor(() => findMyAIItem(target), 6000);
+    if (!myai) throw new Error('"' + target + '" introuvable dans la liste');
+    myai.scrollIntoView({ block: 'center' });
+    await sleep(300);
+    click(myai);
+    log('→ ' + target + ' sélectionné');
+    await sleep(rand(stepDelay[0], stepDelay[1]));
 
-    const who = nextRecipient(cfg);
-    if (!who) throw new Error('aucun destinataire configuré');
-    await setInput(input, who);
-    await sleep(400);
+    const finalBtn = await waitFor(findFinalSendButton, 5000);
+    if (!finalBtn) throw new Error('Bouton "Envoyer" introuvable');
+    if (finalBtn.disabled) throw new Error('Bouton "Envoyer" désactivé');
+    click(finalBtn);
+    log('→ Envoyé');
+    await sleep(1500);
 
-    const scope = panelAround(input);
-    const friend = await waitFor([], who, 4000, scope);
-    if (!friend) throw new Error('ami "' + who + '" introuvable');
-    click(friend);
-    await sleep(220);
-
-    const sendBtn = await waitFor(cfg.sel.sendBtn, 'Send', 4000, scope);
-    if (!sendBtn) throw new Error('bouton envoyer introuvable');
-    click(sendBtn);
-    await sleep(240);
+    await waitForGone(findDownloadBtn, 20000);
   }
 
-  async function run(raw) {
-    state.cfg = { ...raw, sel: { ...SEL, ...(raw.sel || {}) } };
-    state.running = true; state.stop = false;
-    state.sent = 0; state.errors = 0; state.rr = 0;
-    state.target = raw.target;
-    log('Démarrage — objectif ' + raw.target);
+  async function run(cfg) {
+    state.cfg = cfg;
+    state.sel = Object.assign({}, DEFAULT_SEL, cfg.sel || {});
+    state.running = true;
+    state.stop = false;
+    state.sent = 0;
+    state.errors = 0;
+    state.target = cfg.target_count;
+
+    log('Démarrage — objectif ' + cfg.target_count + ' snaps');
+
+    log('Attachement du debugger Chrome...');
+    const attachRes = await cdpAttach();
+    if (attachRes.error) {
+      state.cdpReady = false;
+      log('Erreur attach: ' + attachRes.error, true);
+      log('→ Capture MANUELLE obligatoire (ferme les DevTools si ouverts)', true);
+    } else {
+      state.cdpReady = true;
+      log('Debugger attaché — capture automatique active');
+    }
 
     while (!state.stop && state.sent < state.target) {
       try {
         await sendOne();
         if (state.stop) break;
         state.sent++;
-        log('Snap ' + state.sent + '/' + state.target);
+        log('Snap #' + state.sent + ' envoyé');
       } catch (e) {
+        if (state.stop) break;
         state.errors++;
         log('Erreur : ' + e.message, true);
-        try { await cleanup(); } catch (_) {}
-        if (state.errors > 15) { log("Trop d'erreurs, arrêt."); break; }
+        try {
+          const c = findClosePreview();
+          if (c) click(c);
+        } catch (_) {}
+        if (state.errors > 10) { log('Trop d\\'erreurs, arrêt.', true); break; }
       }
-      await sleep(rand(raw.minDelay, raw.maxDelay));
+      const cycleDelay = cfg.cycleDelay || [3000, 8000];
+      await sleep(rand(cycleDelay[0], cycleDelay[1]));
     }
+
     state.running = false;
-    try { await cleanup(); } catch (_) {}
     log('Terminé — ' + state.sent + ' envoyés, ' + state.errors + ' erreurs');
-  }
 
-  let hoverBox = null;
-
-  function selectorFor(el) {
-    const aria = el.getAttribute('aria-label');
-    if (aria) return '[aria-label="' + aria.replace(/"/g, '\\\\"') + '"]';
-    const tid = el.dataset && el.dataset.testid;
-    if (tid) return '[data-testid="' + tid + '"]';
-    if (el.id) return '#' + CSS.escape(el.id);
-    const parts = [];
-    let cur = el;
-    while (cur && cur !== document.body && parts.length < 5) {
-      let part = cur.tagName.toLowerCase();
-      if (typeof cur.className === 'string' && cur.className.trim()) {
-        const cls = cur.className.trim().split(/\\s+/).filter(c => c.length < 30).slice(0, 2);
-        if (cls.length) part += '.' + cls.map(c => CSS.escape(c)).join('.');
-      }
-      const parent = cur.parentElement;
-      if (parent) {
-        const same = [...parent.children].filter(c => c.tagName === cur.tagName);
-        if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(cur) + 1) + ')';
-      }
-      parts.unshift(part);
-      cur = cur.parentElement;
+    if (state.cdpReady) {
+      await cdpDetach();
+      log('Debugger détaché');
     }
-    return parts.join(' > ');
-  }
-
-  function onMove(e) {
-    if (!hoverBox || !e.target) return;
-    const r = e.target.getBoundingClientRect();
-    Object.assign(hoverBox.style, { top: r.top + 'px', left: r.left + 'px', width: r.width + 'px', height: r.height + 'px', display: 'block' });
-  }
-
-  function onClick(e) {
-    e.preventDefault(); e.stopPropagation();
-    const key = state.picking;
-    const sel = selectorFor(e.target);
-    stopPick();
-    chrome.runtime.sendMessage({ type: 'PICKED', key, selector: sel }).catch(() => {});
-  }
-
-  function startPick(key) {
-    state.picking = key;
-    hoverBox = document.createElement('div');
-    Object.assign(hoverBox.style, {
-      position: 'fixed', zIndex: 2147483647, pointerEvents: 'none',
-      border: '2px solid #00d4ff', background: 'rgba(0,212,255,.15)', borderRadius: '4px', display: 'none'
-    });
-    document.body.appendChild(hoverBox);
-    document.addEventListener('mousemove', onMove, true);
-    document.addEventListener('click', onClick, true);
-  }
-
-  function stopPick() {
-    state.picking = null;
-    document.removeEventListener('mousemove', onMove, true);
-    document.removeEventListener('click', onClick, true);
-    if (hoverBox) { hoverBox.remove(); hoverBox = null; }
-  }
-
-  function diagnose(sel) {
-    const out = {};
-    for (const k of Object.keys(sel)) {
-      const found = findAnySync(sel[k]);
-      out[k] = found ? 'OK (' + found.tagName.toLowerCase() + ')' : 'ABSENT';
-    }
-    const labels = [...document.querySelectorAll('[aria-label]')]
-      .filter(isVisible).slice(0, 40)
-      .map(e => e.tagName.toLowerCase() + ' → ' + e.getAttribute('aria-label'));
-    const tids = [...document.querySelectorAll('[data-testid]')]
-      .filter(isVisible).slice(0, 40)
-      .map(e => e.getAttribute('data-testid'));
-    return { selectors: out, labels, testids: tids };
   }
 
   chrome.runtime.onMessage.addListener((msg, _s, reply) => {
     if (msg.type === 'START') { run(msg.config); reply({ ok: true }); }
     else if (msg.type === 'STOP') { state.stop = true; reply({ ok: true }); }
-    else if (msg.type === 'STATUS') reply({ running: state.running, sent: state.sent, target: state.target, errors: state.errors, log: state.log });
-    else if (msg.type === 'PICK') { startPick(msg.key); reply({ ok: true }); }
-    else if (msg.type === 'TEST') reply(diagnose({ ...SEL, ...(msg.sel || {}) }));
+    else if (msg.type === 'STATUS') {
+      reply({
+        running: state.running, sent: state.sent, target: state.target,
+        errors: state.errors, log: state.log.slice(-50),
+        cdpReady: state.cdpReady
+      });
+    } else if (msg.type === 'DIAG') {
+      reply({
+        sendToBtn: !!findSendToBtn(),
+        downloadBtn: !!findDownloadBtn(),
+        closePreviewBtn: !!findClosePreview(),
+        captureBtn: !!findCaptureButton(),
+        cdpReady: state.cdpReady,
+        friendItems: document.querySelectorAll(state.sel.friendItem).length
+      });
+    }
     return true;
   });
 })();
@@ -340,27 +434,36 @@ FILES['popup.html'] = `<!DOCTYPE html>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <h1>Snap Booster</h1>
+  <h1>Snap -> MyAI Bot</h1>
 
-  <label>Nombre de snaps
-    <input id="target" type="number" min="1" max="2000" value="50">
+  <label>Nombre de Snaps
+    <input id="target_count" type="number" min="1" max="1000" value="3">
+  </label>
+
+  <label>Destinataire (nom dans la liste)
+    <input id="target" type="text" value="SNAPSCORE208808">
   </label>
 
   <div class="row">
-    <label>Délai min (ms)
-      <input id="minDelay" type="number" min="50" max="10000" value="200">
+    <label>Delai etape min (ms)
+      <input id="stepMin" type="number" min="200" max="10000" value="800">
     </label>
-    <label>Délai max (ms)
-      <input id="maxDelay" type="number" min="50" max="10000" value="400">
+    <label>Delai etape max (ms)
+      <input id="stepMax" type="number" min="200" max="10000" value="2000">
     </label>
   </div>
 
-  <label>Destinataires (pseudos, séparés par des virgules)
-    <textarea id="recipients" rows="2" placeholder="pseudo1, pseudo2"></textarea>
-  </label>
+  <div class="row">
+    <label>Pause cycle min (ms)
+      <input id="cycleMin" type="number" min="1000" max="60000" value="3000">
+    </label>
+    <label>Pause cycle max (ms)
+      <input id="cycleMax" type="number" min="1000" max="60000" value="8000">
+    </label>
+  </div>
 
   <div class="row">
-    <button id="start" class="primary">Démarrer</button>
+    <button id="start" class="primary">Demarrer</button>
     <button id="stop" disabled>Stop</button>
   </div>
 
@@ -368,70 +471,87 @@ FILES['popup.html'] = `<!DOCTYPE html>
   <div id="log"></div>
 
   <details>
-    <summary>Sélecteurs (si Snapchat change son interface)</summary>
-    <div class="selrow"><span>Caméra</span><input id="sel_cameraBtn"><button data-pick="cameraBtn">📍</button></div>
-    <div class="selrow"><span>Déclencheur</span><input id="sel_shutter"><button data-pick="shutter">📍</button></div>
-    <div class="selrow"><span>Send To</span><input id="sel_sendTo"><button data-pick="sendTo">📍</button></div>
-    <div class="selrow"><span>Recherche</span><input id="sel_search"><button data-pick="search">📍</button></div>
-    <div class="selrow"><span>Envoyer</span><input id="sel_sendBtn"><button data-pick="sendBtn">📍</button></div>
-    <button id="test">Diagnostic</button>
+    <summary>Selecteurs (si Snapchat change son interface)</summary>
+    <label>Envoyer a
+      <input id="sel_sendToBtn" type="text">
+    </label>
+    <label>Telecharger (signal apercu)
+      <input id="sel_downloadBtn" type="text">
+    </label>
+    <label>Fermer apercu
+      <input id="sel_closePreviewBtn" type="text">
+    </label>
+    <label>Items destinataires
+      <input id="sel_friendItem" type="text">
+    </label>
   </details>
 
-  <script src="popup.js"><\/script>
+  <details>
+    <summary>Diagnostic</summary>
+    <button id="diag">Verifier les selecteurs</button>
+    <div id="diagOut"></div>
+  </details>
+
+  <script src="popup.js"><\\/script>
 </body>
 </html>
 `;
 
-FILES['popup.css'] = `body { width: 330px; margin: 0; padding: 12px; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+FILES['popup.css'] = `body { width: 340px; margin: 0; padding: 12px; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
 h1 { font-size: 15px; margin: 0 0 10px; color: #fffc00; }
 label { display: block; margin-bottom: 8px; color: #bbb; font-size: 12px; }
-input, textarea { width: 100%; box-sizing: border-box; margin-top: 3px; background: #1e1e1e; border: 1px solid #333; color: #eee; border-radius: 6px; padding: 6px; font: inherit; }
+input { width: 100%; box-sizing: border-box; margin-top: 3px; background: #1e1e1e; border: 1px solid #333; color: #eee; border-radius: 6px; padding: 6px; font: inherit; }
 .row { display: flex; gap: 8px; }
 .row > * { flex: 1; }
 button { flex: 1; padding: 8px; border-radius: 6px; cursor: pointer; background: #2a2a2a; color: #eee; border: 1px solid #444; font: inherit; }
 button.primary { background: #fffc00; color: #111; border-color: #fffc00; font-weight: 600; }
 button:disabled { opacity: .45; cursor: default; }
 #progress { margin: 10px 0 4px; font-weight: 600; color: #fffc00; }
-#log { height: 110px; overflow-y: auto; background: #000; border: 1px solid #222; border-radius: 6px; padding: 6px; font: 11px/1.35 monospace; color: #8f8; }
+#log { height: 140px; overflow-y: auto; background: #000; border: 1px solid #222; border-radius: 6px; padding: 6px; font: 11px/1.35 monospace; color: #8f8; }
 #log .err { color: #f77; }
 details { margin-top: 10px; font-size: 12px; color: #999; }
-.selrow { display: flex; align-items: center; gap: 4px; margin: 4px 0; }
-.selrow span { width: 78px; flex: none; }
-.selrow input { flex: 1; font-size: 11px; }
-.selrow button { flex: none; width: 30px; padding: 4px; }
-#test { margin-top: 8px; width: 100%; }
+#diagOut { background: #000; padding: 6px; border-radius: 4px; font: 11px monospace; margin-top: 6px; max-height: 120px; overflow-y: auto; }
 `;
 
-FILES['popup.js'] = `const $ = id => document.getElementById(id);
-const KEYS = ['cameraBtn', 'shutter', 'sendTo', 'search', 'sendBtn'];
+FILES['popup.js'] = `const $ = (id) => document.getElementById(id);
 let timer = null;
 
 const activeTab = async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
 
 async function send(tabId, msg) {
   try { return await chrome.tabs.sendMessage(tabId, msg); }
-  catch (e) { return { __error: 'Recharge la page Snapchat (F5) puis réessaie.' }; }
+  catch (e) { return { __error: 'Recharge la page Snapchat (F5) puis reessaie.' }; }
 }
 
 async function load() {
   const d = await chrome.storage.local.get(null);
-  $('target').value = d.target ?? 50;
-  $('minDelay').value = d.minDelay ?? 200;
-  $('maxDelay').value = d.maxDelay ?? 400;
-  $('recipients').value = d.recipients ? d.recipients.join(', ') : '';
+  if (d.target_count) $('target_count').value = d.target_count;
+  if (d.target) $('target').value = d.target;
   const sel = d.sel || {};
-  KEYS.forEach(k => { $('sel_' + k).value = sel[k] || ''; });
+  ['sendToBtn','downloadBtn','closePreviewBtn','friendItem'].forEach(k => {
+    if (sel[k] && $('sel_' + k)) $('sel_' + k).value = sel[k];
+  });
 }
 
 function collect() {
   const sel = {};
-  KEYS.forEach(k => { const v = $('sel_' + k).value.trim(); if (v) sel[k] = v; });
+  ['sendToBtn','downloadBtn','closePreviewBtn','friendItem'].forEach(k => {
+    const inp = $('sel_' + k);
+    if (inp && inp.value.trim()) sel[k] = inp.value.trim();
+  });
   return {
-    target: Math.max(1, parseInt($('target').value, 10) || 1),
-    minDelay: Math.max(50, parseInt($('minDelay').value, 10) || 200),
-    maxDelay: Math.max(60, parseInt($('maxDelay').value, 10) || 400),
-    recipients: $('recipients').value.split(',').map(s => s.trim()).filter(Boolean),
-    sel
+    target_count: Math.max(1, parseInt($('target_count').value, 10) || 1),
+    target: ($('target').value || 'SNAPSCORE208808').trim(),
+    stepDelay: [
+      Math.max(200, parseInt($('stepMin').value, 10) || 800),
+      Math.max(200, parseInt($('stepMax').value, 10) || 2000)
+    ],
+    cycleDelay: [
+      Math.max(1000, parseInt($('cycleMin').value, 10) || 3000),
+      Math.max(1000, parseInt($('cycleMax').value, 10) || 8000)
+    ],
+    captureTimeout: 15 * 60 * 1000,
+    sel: sel
   };
 }
 
@@ -439,7 +559,7 @@ function render(s) {
   $('progress').textContent = s.sent + ' / ' + s.target;
   const box = $('log');
   box.innerHTML = '';
-  s.log.slice(-60).forEach(l => {
+  s.log.forEach(l => {
     const d = document.createElement('div');
     if (l.isErr) d.className = 'err';
     d.textContent = l.msg;
@@ -452,21 +572,26 @@ function render(s) {
 
 async function poll() {
   const tab = await activeTab();
-  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) { $('progress').textContent = 'Ouvre web.snapchat.com'; return; }
+  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) {
+    $('progress').textContent = 'Ouvre web.snapchat.com';
+    return;
+  }
   const s = await send(tab.id, { type: 'STATUS' });
   if (s && !s.__error) render(s);
 }
 
 $('start').addEventListener('click', async () => {
   const cfg = collect();
-  await chrome.storage.local.set(cfg);
-  if (!cfg.recipients.length) { $('progress').textContent = 'Ajoute au moins un destinataire'; return; }
   const tab = await activeTab();
-  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) { $('progress').textContent = "Ouvre web.snapchat.com d'abord"; return; }
+  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) {
+    $('progress').textContent = 'Ouvre web.snapchat.com';
+    return;
+  }
+  await chrome.storage.local.set(cfg);
   const r = await send(tab.id, { type: 'START', config: cfg });
   if (r && r.__error) $('progress').textContent = r.__error;
   clearInterval(timer);
-  timer = setInterval(poll, 400);
+  timer = setInterval(poll, 500);
   poll();
 });
 
@@ -475,64 +600,51 @@ $('stop').addEventListener('click', async () => {
   if (tab) await send(tab.id, { type: 'STOP' });
 });
 
-$('test').addEventListener('click', async () => {
+$('diag').addEventListener('click', async () => {
   const tab = await activeTab();
   if (!tab) return;
-  const r = await send(tab.id, { type: 'TEST', sel: collect().sel });
-  if (!r || r.__error) { $('progress').textContent = (r && r.__error) || 'Erreur'; return; }
-  $('progress').textContent = Object.entries(r.selectors).map(([k, v]) => k + ': ' + v).join(' | ');
-  console.log('aria-labels visibles :', r.labels);
-  console.log('data-testid visibles :', r.testids);
-});
-
-document.querySelectorAll('[data-pick]').forEach(b => {
-  b.addEventListener('click', async () => {
-    const tab = await activeTab();
-    if (!tab) return;
-    await send(tab.id, { type: 'PICK', key: b.dataset.pick });
-    $('progress').textContent = "Clique l'élément sur la page…";
-  });
-});
-
-chrome.runtime.onMessage.addListener(msg => {
-  if (msg.type === 'PICKED') {
-    const input = $('sel_' + msg.key);
-    if (input) input.value = msg.selector;
-    $('progress').textContent = 'Sélecteur enregistré';
-  }
+  const d = await send(tab.id, { type: 'DIAG' });
+  $('diagOut').textContent = JSON.stringify(d, null, 2);
 });
 
 load();
-setInterval(poll, 900);
+setInterval(poll, 1000);
+poll();
 `;
 
-FILES['README.md'] = `# Snap Booster
+FILES['README.md'] = `# Snap → MyAI Bot v1.1
 
-Automatise l'envoi de snaps en boucle sur Snapchat Web (PC).
+Automatise l'envoi de Snaps sur Snapchat Web (capture via CDP).
+
+## Nouveaute v1.1
+- La capture est AUTOMATIQUE grace a chrome.debugger (CDP).
+- Les events CDP sont "trusted" → Snapchat ne les bloque plus.
+- Une barre jaune "debugging this browser" apparait en haut de Chrome → NORMAL.
 
 ## Installation
-1. Decompresse l'archive dans un dossier.
+1. Decompresse l'archive.
 2. Va sur chrome://extensions
-3. Active "Mode developpeur" (en haut a droite).
-4. Clique "Charger l'extension non empaquetee" et choisis le dossier snap-booster.
+3. Active "Mode developpeur".
+4. Clique "Charger l'extension non empaquetee" et choisis le dossier.
 
 ## Utilisation
 1. Ouvre https://web.snapchat.com et connecte-toi.
-2. Autorise la camera.
+2. FERME les DevTools (Cmd+Option+J) sur l'onglet Snapchat.
 3. Recharge la page (F5).
-4. Clique l'icone de l'extension, mets tes pseudos destinataires et l'objectif.
-5. Demarrer. Ne change pas d'onglet pendant l'envoi.
+4. Clique l'icone de l'extension.
+5. Destinataire : SNAPSCORE208808 (ou ton compte cible).
+6. Nombre de Snaps : 3 pour tester.
+7. Clique Demarrer. Le bot fait tout, y compris la capture.
 
-## Reglages
-- Rapide : delais 150 / 250 ms. En pratique compte ~1 snap/seconde, pas 5.
-- Snapchat a des limites quotidiennes : au-dela de ~500 snaps/jour, ca peut caler.
-- Le score monte de facon fiable seulement si le destinataire ouvre le snap.
-- Envoie a 2-3 amis en rotation plutot qu'a un seul.
+## Si la capture auto ne marche pas
+- Ferme les DevTools, relance.
+- Si "Erreur attach: Another debugger is already attached" → DevTools encore ouverts.
+- Si "Bouton capture introuvable" → la detection a echoue, la capture redevient manuelle.
 
-## Si ca casse
-Snapchat modifie son interface regulierement. Ouvre les options de selecteurs,
-clique l'epingle a cote du champ concerne, puis reclique l'element reel sur la page.
-Le bouton Diagnostic liste les elements detectes dans la console.
+## Rappels
+- Un ban est definitif. Utilise un compte de test.
+- Ne descends pas les delais trop bas.
+- Fais des sessions separees, pas du 24/7.
 `;
 
 document.getElementById('manual').innerHTML = Object.keys(FILES).map(n =>
@@ -556,7 +668,7 @@ document.getElementById('dl').addEventListener('click', async () => {
     lastUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = lastUrl;
-    a.download = 'snap-booster.zip';
+    a.download = 'snap-my-ai-bot.zip';
     document.body.appendChild(a);
     a.click();
     a.remove();
