@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<title>Snap Bot v3 — générateur</title>
+<title>Snap Bot v4 — générateur</title>
 <style>
   body { font: 14px/1.5 system-ui, sans-serif; background: #0a0a0a; color: #eee; padding: 24px; max-width: 720px; margin: 0 auto; }
   h2 { margin: 0 0 6px; color: #fffc00; font-size: 18px; }
@@ -17,8 +17,8 @@
 </style>
 </head>
 <body>
-<h2>Snap Bot v3 — dossier complet</h2>
-<p class="sub">Flow validé : CDP capture (52×52) → Envoyer à → snapscore → Envoyer → boucle. Sans pause de cycle.</p>
+<h2>Snap Bot v4 — dossier complet</h2>
+<p class="sub">Refonte totale : aucun content script. Background orchestre tout via executeScript + CDP.</p>
 
 <button id="dl">Télécharger snap-bot.zip</button>
 <button id="open" class="sec">Ouvrir dans un nouvel onglet</button>
@@ -38,9 +38,9 @@ const FILES = {};
 FILES['manifest.json'] = `{
   "manifest_version": 3,
   "name": "Snap Bot",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "description": "Envoie tes Snaps automatiquement via CDP.",
-  "permissions": ["storage", "tabs", "activeTab", "debugger"],
+  "permissions": ["storage", "tabs", "activeTab", "debugger", "scripting"],
   "host_permissions": ["https://web.snapchat.com/*"],
   "background": {
     "service_worker": "background.js"
@@ -48,181 +48,216 @@ FILES['manifest.json'] = `{
   "action": {
     "default_popup": "popup.html",
     "default_title": "Snap Bot"
-  },
-  "content_scripts": [
-    {
-      "matches": ["https://web.snapchat.com/*"],
-      "js": ["content.js"],
-      "run_at": "document_idle"
-    }
-  ]
+  }
 }
 `;
 
-FILES['background.js'] = `// Background — gere les clics CDP (events "trusted")
+FILES['background.js'] = `// Snap Bot v4 - Background orchestrator
+// Toute la logique est ici. Utilise executeScript + chrome.debugger (CDP).
 
-chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (!sender.tab) { reply({ error: 'no tab' }); return; }
-  const tabId = sender.tab.id;
+let S = {
+  running: false,
+  stop: false,
+  sent: 0,
+  target: 0,
+  errors: 0,
+  log: [],
+  tabId: null,
+  cdpAttached: false,
+  cdpError: null,
+  cfg: null
+};
 
-  if (msg.type === 'CDP_ATTACH') {
-    attachDebugger(tabId).then(reply).catch(e => reply({ error: e.message }));
+function log(msg, lvl) {
+  lvl = lvl || 'info';
+  S.log.push({ t: Date.now(), msg: msg, lvl: lvl });
+  if (S.log.length > 300) S.log.shift();
+  console.log('[SnapBot] ' + lvl.toUpperCase() + ' ' + msg);
+}
+
+function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+function rand(a, b) { return Math.floor(a + Math.random() * (b - a + 1)); }
+
+chrome.runtime.onMessage.addListener(function(msg, sender, reply) {
+  if (msg.type === 'START') {
+    handleStart(msg.config).catch(function(e) { log('Erreur fatale: ' + e.message, 'err'); });
+    reply({ ok: true });
     return true;
   }
-  if (msg.type === 'CDP_DETACH') {
-    detachDebugger(tabId).then(reply).catch(e => reply({ error: e.message }));
-    return true;
-  }
-  if (msg.type === 'CDP_CLICK') {
-    cdpClick(tabId, msg.x, msg.y).then(reply).catch(e => reply({ error: e.message }));
+  if (msg.type === 'STOP') { S.stop = true; reply({ ok: true }); return true; }
+  if (msg.type === 'STATUS') { reply(getState()); return true; }
+  if (msg.type === 'DIAG') {
+    handleDiag().then(reply).catch(function(e) { reply({ error: e.message }); });
     return true;
   }
 });
 
-function attachDebugger(tabId) {
-  return new Promise((resolve, reject) => {
-    chrome.debugger.attach({ tabId }, '1.3', () => {
+function getState() {
+  return {
+    running: S.running,
+    sent: S.sent,
+    target: S.target,
+    errors: S.errors,
+    log: S.log.slice(-80),
+    cdpReady: S.cdpAttached,
+    cdpError: S.cdpError
+  };
+}
+
+async function getSnapTab() {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs[0];
+  if (!tab) throw new Error('Aucun onglet actif');
+  if (!/web\\.snapchat\\.com/.test(tab.url || '')) {
+    throw new Error('Ouvre web.snapchat.com dans l\\'onglet actif. URL actuelle: ' + (tab.url || 'vide'));
+  }
+  return tab;
+}
+
+function cdpAttach(tabId) {
+  return new Promise(function(resolve, reject) {
+    chrome.debugger.attach({ tabId: tabId }, '1.3', function() {
       if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
-      else resolve({ ok: true });
+      else resolve();
     });
   });
 }
 
-function detachDebugger(tabId) {
-  return new Promise((resolve) => {
-    chrome.debugger.detach({ tabId }, () => resolve({ ok: true }));
+function cdpDetach(tabId) {
+  return new Promise(function(resolve) {
+    chrome.debugger.detach({ tabId: tabId }, function() { resolve(); });
   });
 }
 
-async function cdpClick(tabId, x, y) {
-  await sendCommand(tabId, 'Input.dispatchMouseEvent', {
-    type: 'mouseMoved', x, y, button: 'none', buttons: 0
-  });
-  await sleep(40);
-  await sendCommand(tabId, 'Input.dispatchMouseEvent', {
-    type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1
-  });
-  await sleep(70);
-  await sendCommand(tabId, 'Input.dispatchMouseEvent', {
-    type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1
-  });
-  return { ok: true };
-}
-
-function sendCommand(tabId, method, params) {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('CDP timeout')), 5000);
-    chrome.debugger.sendCommand({ tabId }, method, params, (r) => {
-      clearTimeout(t);
+function cdpCmd(tabId, method, params) {
+  return new Promise(function(resolve, reject) {
+    chrome.debugger.sendCommand({ tabId: tabId }, method, params, function(r) {
       if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
       else resolve(r);
     });
   });
 }
 
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-`;
+async function cdpClick(tabId, x, y) {
+  await cdpCmd(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: x, y: y, button: 'none', buttons: 0 });
+  await sleep(40);
+  await cdpCmd(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: x, y: y, button: 'left', buttons: 1, clickCount: 1 });
+  await sleep(70);
+  await cdpCmd(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: x, y: y, button: 'left', buttons: 0, clickCount: 1 });
+}
 
-FILES['content.js'] = `// Snap Bot v3 — Flow: CDP capture (52x52) -> Envoyer a -> snapscore -> Envoyer -> loop
-// Sans pause de cycle — l'utilisateur controle avec le bouton Stop.
+async function evalPage(tabId, func, args) {
+  args = args || [];
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tabId },
+    func: func,
+    args: args
+  });
+  return results[0] ? results[0].result : null;
+}
 
-(() => {
-  if (window.__snapBot) return;
-  window.__snapBot = true;
-
-  const state = {
-    running: false, stop: false, sent: 0, target: 0, errors: 0,
-    log: [], cfg: null, cdpReady: false
-  };
-
-  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-  const rand = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
-
-  function log(msg, level) {
-    const lvl = level || 'info';
-    state.log.push({ t: Date.now(), msg, lvl });
-    if (state.log.length > 300) state.log.shift();
-    console.log('[SnapBot]', lvl.toUpperCase(), msg);
-  }
-
-  // ===== FINDERS =====
-
-  // Capture = div ~52x52, bottom-center
-  function findCaptureButton() {
+async function findCapture(tabId) {
+  return evalPage(tabId, function() {
     const w = window.innerWidth, h = window.innerHeight;
-    const candidates = [...document.querySelectorAll('div, button')].filter(el => {
+    const cands = [];
+    document.querySelectorAll('div, button').forEach(function(el) {
       const r = el.getBoundingClientRect();
-      if (r.width < 45 || r.width > 65) return false;
-      if (Math.abs(r.width - r.height) > 8) return false;
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
-      if (Math.abs(cx - w / 2) > w * 0.15) return false;
-      if (cy < h * 0.65) return false;
-      return true;
+      if (r.width < 45 || r.width > 65) return;
+      if (Math.abs(r.width - r.height) > 8) return;
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (Math.abs(cx - w / 2) > w * 0.15) return;
+      if (cy < h * 0.65) return;
+      cands.push(el);
     });
-    candidates.sort((a, b) => {
+    if (!cands.length) return null;
+    cands.sort(function(a, b) {
       const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
       if (a.tagName === 'DIV' && b.tagName !== 'DIV') return -1;
       if (a.tagName !== 'DIV' && b.tagName === 'DIV') return 1;
       return rb.top - ra.top;
     });
-    return candidates[0] || null;
-  }
+    const el = cands[0];
+    const r = el.getBoundingClientRect();
+    return { cx: Math.round(r.left + r.width/2), cy: Math.round(r.top + r.height/2), w: Math.round(r.width), h: Math.round(r.height), tag: el.tagName.toLowerCase() };
+  });
+}
 
-  // "Envoyer à" — button.YatIx (fGS78) text = "Envoyer à"
-  function findSendToBtn() {
-    for (const b of document.querySelectorAll('button.fGS78, button.YatIx')) {
-      const t = (b.textContent || '').trim();
-      if (/^envoyer\\s*à/i.test(t)) return b;
+async function hasPreview(tabId) {
+  return evalPage(tabId, function() {
+    const btns = document.querySelectorAll('button');
+    for (let i = 0; i < btns.length; i++) {
+      const t = btns[i].title || btns[i].getAttribute('title') || '';
+      if (/télécharger|download/i.test(t)) return true;
+    }
+    return false;
+  });
+}
+
+async function hasSendTo(tabId) {
+  return evalPage(tabId, function() {
+    const btns = document.querySelectorAll('button');
+    for (let i = 0; i < btns.length; i++) {
+      const t = (btns[i].textContent || '').trim().toLowerCase();
+      if (t === 'envoyer à' || t === 'envoyer a') return true;
+    }
+    return false;
+  });
+}
+
+async function hasFinalSend(tabId) {
+  return evalPage(tabId, function() {
+    const btns = document.querySelectorAll('button');
+    for (let i = 0; i < btns.length; i++) {
+      const t = (btns[i].textContent || '').trim().toLowerCase();
+      if (t === 'envoyer') return { present: true, disabled: btns[i].disabled };
     }
     return null;
-  }
+  });
+}
 
-  // Final "Envoyer" — button.YatIx text = "Envoyer" ou "Envoyer (1)"
-  function findFinalSendButton() {
-    for (const b of document.querySelectorAll('button.fGS78, button.YatIx')) {
-      const t = (b.textContent || '').trim();
-      if (/^envoyer$/i.test(t) || /^envoyer\\s*\\(\\d+\\)$/i.test(t)) return b;
+async function clickSendTo(tabId) {
+  return evalPage(tabId, function() {
+    const btns = document.querySelectorAll('button');
+    let btn = null;
+    for (let i = 0; i < btns.length; i++) {
+      const t = (btns[i].textContent || '').trim().toLowerCase();
+      if (t === 'envoyer à' || t === 'envoyer a') { btn = btns[i]; break; }
     }
-    return null;
-  }
+    if (!btn) return { ok: false, reason: 'not found' };
+    const r = btn.getBoundingClientRect();
+    const base = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width/2, clientY: r.top + r.height/2 };
+    try {
+      btn.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      btn.dispatchEvent(new MouseEvent('mousedown', base));
+      btn.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      btn.dispatchEvent(new MouseEvent('mouseup', base));
+      btn.dispatchEvent(new MouseEvent('click', base));
+    } catch (e) {}
+    if (typeof btn.click === 'function') { try { btn.click(); } catch (e) {} }
+    return { ok: true };
+  });
+}
 
-  // Preview signal: bouton "Télécharger"
-  function findDownloadBtn() {
-    return document.querySelector('button[title*="élécharger" i], button[title*="ownload" i]');
-  }
-
-  // Fermer l'aperçu
-  function findClosePreview() {
-    for (const b of document.querySelectorAll('button')) {
-      const t = b.title || b.getAttribute('title') || '';
-      if (/ferme.*aperçu|close.*preview/i.test(t)) return b;
-    }
-    return null;
-  }
-
-  // Ami dans la liste (par textContent)
-  function findFriend(name) {
-    const target = (name || '').toLowerCase().trim();
-    if (!target) return null;
-    for (const li of document.querySelectorAll('li')) {
-      const txt = (li.textContent || '').toLowerCase();
-      if (!txt.includes(target)) continue;
-      const r = li.getBoundingClientRect();
-      if (r.height > 20) return li;
-    }
-    return null;
-  }
-
-  // ===== CLICK =====
-  function click(el) {
-    if (!el) return;
+async function clickFriend(tabId, name) {
+  return evalPage(tabId, function(target) {
+    const t = target.toLowerCase().trim();
+    const cands = [];
+    document.querySelectorAll('li, div').forEach(function(el) {
+      const r = el.getBoundingClientRect();
+      if (r.height < 15 || r.height > 100) return;
+      if (r.width < 40) return;
+      const txt = (el.textContent || '').toLowerCase().trim();
+      if (txt.indexOf(t) === -1) return;
+      cands.push(el);
+    });
+    cands.sort(function(a, b) {
+      return (a.textContent || '').length - (b.textContent || '').length;
+    });
+    if (!cands.length) return { ok: false };
+    const el = cands[0];
     try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
     const r = el.getBoundingClientRect();
-    const base = {
-      bubbles: true, cancelable: true, view: window,
-      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2
-    };
+    const base = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width/2, clientY: r.top + r.height/2 };
     try {
       el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
       el.dispatchEvent(new MouseEvent('mousedown', base));
@@ -231,179 +266,212 @@ FILES['content.js'] = `// Snap Bot v3 — Flow: CDP capture (52x52) -> Envoyer a
       el.dispatchEvent(new MouseEvent('click', base));
     } catch (e) {}
     if (typeof el.click === 'function') { try { el.click(); } catch (e) {} }
-  }
+    return { ok: true };
+  }, [name]);
+}
 
-  function cdpSend(type, payload) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage(Object.assign({ type }, payload || {}), (resp) => {
-        if (chrome.runtime.lastError) resolve({ error: chrome.runtime.lastError.message });
-        else resolve(resp || { error: 'no response' });
-      });
-    });
-  }
-
-  async function waitFor(fn, timeout) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) {
-      if (state.stop) return null;
-      const f = fn();
-      if (f) return f;
-      await sleep(150);
+async function clickFinalSend(tabId) {
+  return evalPage(tabId, function() {
+    const btns = document.querySelectorAll('button');
+    let btn = null;
+    for (let i = 0; i < btns.length; i++) {
+      const t = (btns[i].textContent || '').trim().toLowerCase();
+      if (t === 'envoyer') { btn = btns[i]; break; }
     }
-    return null;
-  }
-
-  async function waitForGone(fn, timeout) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) {
-      if (state.stop) return true;
-      if (!fn()) return true;
-      await sleep(150);
-    }
-    return false;
-  }
-
-  // ===== ONE CYCLE =====
-  async function sendOne() {
-    const cfg = state.cfg;
-    const target = cfg.target || 'snapscore';
-    const [sMin, sMax] = cfg.stepDelay || [400, 800];
-
-    // 1. Capture via CDP — double clic
-    const cap = findCaptureButton();
-    if (!cap) throw new Error('bouton capture introuvable');
-    const r = cap.getBoundingClientRect();
-    const cx = Math.round(r.left + r.width / 2);
-    const cy = Math.round(r.top + r.height / 2);
-    log('CDP capture (' + cx + ',' + cy + ')');
-
-    const c1 = await cdpSend('CDP_CLICK', { x: cx, y: cy });
-    if (c1.error) log('CDP erreur: ' + c1.error, 'err');
-    await sleep(400);
-
-    // Si l'aperçu n'est pas apparu, 2e clic
-    if (!findDownloadBtn()) {
-      const c2 = await cdpSend('CDP_CLICK', { x: cx, y: cy });
-      if (c2.error) log('CDP erreur 2: ' + c2.error, 'err');
-      await sleep(400);
-    }
-
-    // 2. Attente aperçu
-    log("Attente de l'aperçu...");
-    const preview = await waitFor(findDownloadBtn, cfg.captureTimeout || 15000);
-    if (!preview) throw new Error('aperçu pas apparu');
-    log('Aperçu détecté', 'ok');
-    await sleep(200);
-
-    // 3. "Envoyer à"
-    const sendTo = await waitFor(findSendToBtn, 5000);
-    if (!sendTo) throw new Error('"Envoyer à" introuvable');
-    click(sendTo);
-    log('→ Envoyer à');
-    await sleep(rand(sMin, sMax));
-
-    // 4. Sélection ami
-    const friend = await waitFor(() => findFriend(target), 5000);
-    if (!friend) throw new Error('"' + target + '" introuvable dans la liste');
-    click(friend);
-    log('→ ' + target + ' sélectionné', 'ok');
-    await sleep(rand(sMin, sMax));
-
-    // 5. "Envoyer" final
-    const finalBtn = await waitFor(findFinalSendButton, 5000);
-    if (!finalBtn) throw new Error('Bouton "Envoyer" introuvable');
-    if (finalBtn.disabled) throw new Error('Bouton "Envoyer" désactivé');
-    click(finalBtn);
-    log('→ Envoyé', 'ok');
-    await sleep(600);
-
-    // 6. Attente retour caméra
-    await waitForGone(findDownloadBtn, 8000);
-  }
-
-  // ===== MAIN LOOP =====
-  async function run(cfg) {
-    state.cfg = cfg;
-    state.running = true;
-    state.stop = false;
-    state.sent = 0;
-    state.errors = 0;
-    state.target = cfg.target_count;
-
-    log('Démarrage — objectif ' + cfg.target_count + ' snaps vers "' + cfg.target + '"', 'ok');
-
-    log('Attachement du debugger Chrome...');
-    const attachRes = await cdpSend('CDP_ATTACH');
-    if (attachRes.error) {
-      state.cdpReady = false;
-      log('Attach échoué: ' + attachRes.error, 'err');
-      log('→ FERME les DevTools (Cmd+Option+J) et relance', 'err');
-      state.running = false;
-      return;
-    }
-    state.cdpReady = true;
-    log('CDP attaché — capture auto active', 'ok');
-
-    while (!state.stop && state.sent < state.target) {
-      try {
-        await sendOne();
-        if (state.stop) break;
-        state.sent++;
-        log('✅ Snap #' + state.sent + '/' + state.target + ' envoyé', 'ok');
-      } catch (e) {
-        if (state.stop) break;
-        state.errors++;
-        log('Erreur: ' + e.message, 'err');
-        try {
-          const c = findClosePreview();
-          if (c) click(c);
-        } catch (_) {}
-        if (state.errors > 15) { log("Trop d'erreurs, arrêt", 'err'); break; }
-      }
-      const [cMin, cMax] = cfg.cycleDelay || [100, 300];
-      await sleep(rand(cMin, cMax));
-    }
-
-    state.running = false;
-    log('Terminé — ' + state.sent + ' envoyés, ' + state.errors + ' erreurs',
-        state.errors > 0 ? 'warn' : 'ok');
-
-    if (state.cdpReady) {
-      await cdpSend('CDP_DETACH');
-      log('Debugger détaché');
-    }
-  }
-
-  // ===== MESSAGES =====
-  chrome.runtime.onMessage.addListener((msg, _s, reply) => {
-    if (msg.type === 'START') { run(msg.config); reply({ ok: true }); }
-    else if (msg.type === 'STOP') { state.stop = true; reply({ ok: true }); }
-    else if (msg.type === 'STATUS') {
-      reply({
-        running: state.running, sent: state.sent, target: state.target,
-        errors: state.errors, log: state.log.slice(-80), cdpReady: state.cdpReady
-      });
-    }
-    else if (msg.type === 'DIAG') {
-      const cap = findCaptureButton();
-      const capR = cap ? cap.getBoundingClientRect() : null;
-      reply({
-        captureBtn: cap ? {
-          tag: cap.tagName.toLowerCase(),
-          pos: capR ? Math.round(capR.left + capR.width/2) + ',' + Math.round(capR.top + capR.height/2) : '',
-          size: capR ? Math.round(capR.width) + 'x' + Math.round(capR.height) : ''
-        } : 'ABSENT',
-        sendToBtn: !!findSendToBtn(),
-        finalBtn: !!findFinalSendButton(),
-        downloadBtn: !!findDownloadBtn(),
-        closePreview: !!findClosePreview(),
-        friendFound: !!findFriend(state.cfg ? state.cfg.target : 'snapscore'),
-        viewport: window.innerWidth + 'x' + window.innerHeight
-      });
-    }
-    return true;
+    if (!btn) return { ok: false, reason: 'not found' };
+    if (btn.disabled) return { ok: false, reason: 'disabled' };
+    const r = btn.getBoundingClientRect();
+    const base = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width/2, clientY: r.top + r.height/2 };
+    try {
+      btn.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      btn.dispatchEvent(new MouseEvent('mousedown', base));
+      btn.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      btn.dispatchEvent(new MouseEvent('mouseup', base));
+      btn.dispatchEvent(new MouseEvent('click', base));
+    } catch (e) {}
+    if (typeof btn.click === 'function') { try { btn.click(); } catch (e) {} }
+    return { ok: true };
   });
-})();
+}
+
+async function waitFor(fn, timeout) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (S.stop) return false;
+    try { if (await fn()) return true; } catch (e) {}
+    await sleep(200);
+  }
+  return false;
+}
+
+async function sendOne(tabId) {
+  const target = S.cfg.target || 'snapscore';
+
+  const cap = await findCapture(tabId);
+  if (!cap) throw new Error('Bouton capture introuvable');
+  log('Capture trouvé: ' + cap.tag + ' ' + cap.w + 'x' + cap.h + ' @ (' + cap.cx + ',' + cap.cy + ')');
+  await cdpClick(tabId, cap.cx, cap.cy);
+  await sleep(400);
+
+  if (!(await hasPreview(tabId))) {
+    log('Pas d\\'aperçu, 2e clic CDP...');
+    await cdpClick(tabId, cap.cx, cap.cy);
+    await sleep(400);
+  }
+
+  const previewOk = await waitFor(function() { return hasPreview(tabId); }, 6000);
+  if (!previewOk) throw new Error('Aperçu pas apparu après 2 clics CDP');
+  log('Aperçu détecté', 'ok');
+  await sleep(200);
+
+  const sendToOk = await waitFor(function() { return hasSendTo(tabId); }, 4000);
+  if (!sendToOk) throw new Error('Bouton "Envoyer à" introuvable');
+  const r1 = await clickSendTo(tabId);
+  if (!r1 || !r1.ok) throw new Error('Clic "Envoyer à" échoué: ' + (r1 && r1.reason));
+  log('→ Envoyer à');
+  await sleep(rand(500, 900));
+
+  let friendOk = false;
+  for (let i = 0; i < 10 && !friendOk; i++) {
+    if (S.stop) throw new Error('STOP');
+    const r = await clickFriend(tabId, target);
+    if (r && r.ok) friendOk = true;
+    else await sleep(300);
+  }
+  if (!friendOk) throw new Error('Ami "' + target + '" introuvable dans la liste');
+  log('→ ' + target + ' sélectionné', 'ok');
+  await sleep(rand(500, 900));
+
+  const finalOk = await waitFor(async function() {
+    const f = await hasFinalSend(tabId);
+    return f && !f.disabled;
+  }, 4000);
+  if (!finalOk) throw new Error('Bouton "Envoyer" introuvable ou désactivé');
+  const r3 = await clickFinalSend(tabId);
+  if (!r3 || !r3.ok) throw new Error('Clic "Envoyer" échoué: ' + (r3 && r3.reason));
+  log('→ Envoyé', 'ok');
+  await sleep(800);
+
+  const end = Date.now() + 8000;
+  while (Date.now() < end) {
+    if (S.stop) return;
+    if (!(await hasPreview(tabId))) return;
+    await sleep(200);
+  }
+}
+
+async function runLoop() {
+  while (!S.stop && S.sent < S.target) {
+    try {
+      await sendOne(S.tabId);
+      if (S.stop) break;
+      S.sent++;
+      log('✅ Snap ' + S.sent + '/' + S.target + ' envoyé', 'ok');
+    } catch (e) {
+      if (S.stop) break;
+      S.errors++;
+      log('Erreur: ' + e.message, 'err');
+      if (S.errors > 15) { log('Trop d\\'erreurs, arrêt', 'err'); break; }
+      await sleep(1000);
+    }
+  }
+  S.running = false;
+  log('Terminé: ' + S.sent + '/' + S.target + ', ' + S.errors + ' erreurs', S.errors > 0 ? 'warn' : 'ok');
+}
+
+async function handleStart(cfg) {
+  if (S.running) { log('Déjà en cours', 'warn'); return; }
+
+  S.stop = false;
+  S.sent = 0;
+  S.errors = 0;
+  S.log = [];
+  S.cfg = cfg;
+  S.target = cfg.target_count;
+  S.cdpError = null;
+
+  let tab;
+  try { tab = await getSnapTab(); }
+  catch (e) { log(e.message, 'err'); return; }
+  S.tabId = tab.id;
+
+  log('Démarrage — ' + cfg.target_count + ' snaps vers "' + cfg.target + '"', 'ok');
+
+  log('Attachement CDP...');
+  try {
+    await cdpAttach(tab.id);
+    S.cdpAttached = true;
+    log('CDP attaché ✅', 'ok');
+  } catch (e) {
+    S.cdpAttached = false;
+    S.cdpError = e.message;
+    log('CDP attach ÉCHOUÉ: ' + e.message, 'err');
+    log('⚠ Ferme les DevTools (Cmd+Option+J) et relance', 'err');
+    return;
+  }
+
+  S.running = true;
+  await runLoop();
+
+  try { await cdpDetach(S.tabId); } catch (e) {}
+  S.cdpAttached = false;
+  log('CDP détaché');
+}
+
+async function handleDiag() {
+  let tab;
+  try { tab = await getSnapTab(); }
+  catch (e) { return { error: e.message }; }
+
+  const diag = await evalPage(tab.id, function() {
+    const w = window.innerWidth, h = window.innerHeight;
+    const cands = [];
+    document.querySelectorAll('div, button').forEach(function(el) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 45 || r.width > 65) return;
+      if (Math.abs(r.width - r.height) > 8) return;
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (Math.abs(cx - w / 2) > w * 0.15) return;
+      if (cy < h * 0.65) return;
+      cands.push(el);
+    });
+    let sendToBtn = false;
+    document.querySelectorAll('button').forEach(function(b) {
+      const t = (b.textContent || '').trim().toLowerCase();
+      if (t === 'envoyer à' || t === 'envoyer a') sendToBtn = true;
+    });
+    let finalBtn = false;
+    document.querySelectorAll('button').forEach(function(b) {
+      const t = (b.textContent || '').trim().toLowerCase();
+      if (t === 'envoyer') finalBtn = true;
+    });
+    let downloadBtn = false;
+    document.querySelectorAll('button').forEach(function(b) {
+      const t = b.title || b.getAttribute('title') || '';
+      if (/télécharger|download/i.test(t)) downloadBtn = true;
+    });
+    return {
+      captureCount: cands.length,
+      captureBtn: cands[0] ? (function() {
+        const r = cands[0].getBoundingClientRect();
+        return { tag: cands[0].tagName.toLowerCase(), pos: Math.round(r.left+r.width/2)+','+Math.round(r.top+r.height/2), size: Math.round(r.width)+'x'+Math.round(r.height) };
+      })() : null,
+      sendToBtn: sendToBtn,
+      finalBtn: finalBtn,
+      downloadBtn: downloadBtn,
+      liCount: document.querySelectorAll('li').length,
+      viewport: w + 'x' + h,
+      url: location.href
+    };
+  });
+
+  return {
+    page: diag,
+    cdp: S.cdpAttached ? 'attached' : 'not attached',
+    tabId: tab.id,
+    running: S.running
+  };
+}
 `;
 
 FILES['popup.html'] = `<!DOCTYPE html>
@@ -417,7 +485,7 @@ FILES['popup.html'] = `<!DOCTYPE html>
   <header>
     <span class="logo">👻</span>
     <h1>Snap Bot</h1>
-    <span class="version">v3.0</span>
+    <span class="version">v4.0</span>
   </header>
 
   <div class="card">
@@ -459,10 +527,10 @@ FILES['popup.html'] = `<!DOCTYPE html>
   <details style="margin-top: 10px;">
     <summary>🔧 Diagnostic</summary>
     <button id="diag" class="diag-btn">🔍 Lancer le diagnostic</button>
-    <pre id="diagOut">Clique pour vérifier les sélecteurs</pre>
+    <pre id="diagOut">Clique pour vérifier</pre>
   </details>
 
-  <script src="popup.js"><\\/script>
+  <script src="popup.js"></script>
 </div>
 </body>
 </html>
@@ -643,14 +711,6 @@ details pre {
 
 FILES['popup.js'] = `const $ = (id) => document.getElementById(id);
 let pollTimer = null;
-let lastState = { log: [] };
-
-const activeTab = async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
-
-async function send(tabId, msg) {
-  try { return await chrome.tabs.sendMessage(tabId, msg); }
-  catch (e) { return { __error: 'Page Snapchat non connectee. Recharge (F5).' }; }
-}
 
 async function loadConfig() {
   const d = await chrome.storage.local.get(null);
@@ -661,19 +721,14 @@ async function loadConfig() {
 function collect() {
   return {
     target_count: Math.max(1, parseInt($('target_count').value, 10) || 1),
-    target: ($('target').value || 'snapscore').trim(),
-    stepDelay: [400, 800],
-    cycleDelay: [100, 300],
-    captureTimeout: 15000
+    target: ($('target').value || 'snapscore').trim()
   };
 }
 
 function fmtTime(ts) { return new Date(ts).toTimeString().slice(0, 8); }
 
-function escapeHtml(str) {
-  return String(str).replace(/[&<>"']/g, c => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-  }[c]));
+function esc(str) {
+  return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 function render(s) {
@@ -685,7 +740,7 @@ function render(s) {
   const stateEl = $('state');
   if (running) {
     stateEl.classList.add('running');
-    $('stateText').textContent = s.cdpReady ? 'En cours — CDP actif' : 'En cours';
+    $('stateText').textContent = s.cdpReady ? 'En cours — CDP actif' : (s.cdpError ? 'Erreur CDP' : 'En cours');
   } else {
     stateEl.classList.remove('running');
     $('stateText').textContent = sent > 0 ? 'Terminé' : 'Prêt';
@@ -698,52 +753,39 @@ function render(s) {
   if (s.log && s.log.length > 0) {
     logBox.innerHTML = s.log.slice(-60).map(l => {
       const lvl = l.lvl || 'info';
-      return '<div class="entry ' + lvl + '">' +
-             '<span class="time">' + fmtTime(l.t) + '</span>' +
-             '<span class="msg">' + escapeHtml(l.msg) + '</span></div>';
+      return '<div class="entry ' + lvl + '"><span class="time">' + fmtTime(l.t) + '</span><span class="msg">' + esc(l.msg) + '</span></div>';
     }).join('');
     logBox.scrollTop = logBox.scrollHeight;
   }
-
-  lastState = s;
 }
 
 async function poll() {
-  const tab = await activeTab();
-  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) {
-    $('stateText').textContent = 'Ouvre web.snapchat.com';
-    return;
+  try {
+    const s = await chrome.runtime.sendMessage({ type: 'STATUS' });
+    if (s) render(s);
+  } catch (e) {
+    $('stateText').textContent = 'Service worker endormi';
   }
-  const s = await send(tab.id, { type: 'STATUS' });
-  if (s && !s.__error) render(s);
 }
 
 $('start').addEventListener('click', async () => {
   const cfg = collect();
-  const tab = await activeTab();
-  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) {
-    $('stateText').textContent = 'Ouvre web.snapchat.com';
-    return;
-  }
   await chrome.storage.local.set(cfg);
-  const r = await send(tab.id, { type: 'START', config: cfg });
-  if (r && r.__error) $('stateText').textContent = r.__error;
+  await chrome.runtime.sendMessage({ type: 'START', config: cfg });
   clearInterval(pollTimer);
-  pollTimer = setInterval(poll, 500);
+  pollTimer = setInterval(poll, 400);
   poll();
 });
 
 $('stop').addEventListener('click', async () => {
-  const tab = await activeTab();
-  if (tab) await send(tab.id, { type: 'STOP' });
+  await chrome.runtime.sendMessage({ type: 'STOP' });
 });
 
 $('copyLog').addEventListener('click', async () => {
-  const log = (lastState.log || [])
-    .map(l => '[' + fmtTime(l.t) + '] ' + (l.lvl || 'info').toUpperCase() + ' ' + l.msg)
-    .join('\\n');
   try {
-    await navigator.clipboard.writeText(log);
+    const s = await chrome.runtime.sendMessage({ type: 'STATUS' });
+    const log = (s.log || []).map(l => '[' + fmtTime(l.t) + '] ' + (l.lvl || 'info').toUpperCase() + ' ' + l.msg).join('\\n');
+    await navigator.clipboard.writeText(log || '(vide)');
     $('copyLog').textContent = 'Copié ✓';
     setTimeout(() => $('copyLog').textContent = 'Copier', 1500);
   } catch (e) {
@@ -752,57 +794,64 @@ $('copyLog').addEventListener('click', async () => {
 });
 
 $('diag').addEventListener('click', async () => {
-  const tab = await activeTab();
-  if (!tab) return;
-  const d = await send(tab.id, { type: 'DIAG' });
-  $('diagOut').textContent = JSON.stringify(d, null, 2);
+  $('diagOut').textContent = 'Diagnostic en cours...';
+  try {
+    const d = await chrome.runtime.sendMessage({ type: 'DIAG' });
+    $('diagOut').textContent = JSON.stringify(d, null, 2);
+  } catch (e) {
+    $('diagOut').textContent = 'Erreur: ' + e.message;
+  }
 });
 
 loadConfig();
-setInterval(poll, 1000);
+setInterval(poll, 800);
 poll();
 `;
 
-FILES['README.md'] = `# Snap Bot v3
+FILES['README.md'] = `# Snap Bot v4
 
 Extension Chrome pour automatiser l'envoi de Snaps sur Snapchat Web.
 
-## Flow (valide par l'utilisateur)
-1. CDP click sur le bouton capture (div 52x52 en bas centre) -> x2
-2. Attente de l'apercu
-3. Clic "Envoyer a"
-4. Clic sur "snapscore" dans la liste (deja visible, pas de recherche)
-5. Clic "Envoyer" final
-6. Retour camera -> boucle
-
-## Pas de pause de cycle
-L'utilisateur clique Stop dans l'extension pour arreter.
+## Architecture v4
+- AUCUN content script. Tout passe par le background (service worker).
+- Le background injecte les fonctions via chrome.scripting.executeScript.
+- Les clics capture passent par chrome.debugger (CDP) -> events "trusted".
+- Le popup ne fait que parler au background (canal permanent).
 
 ## Installation
 1. Decompresse l'archive dans un dossier.
 2. Va sur chrome://extensions
-3. Active "Mode developpeur".
-4. "Charger l'extension non empaquetee" -> choisis le dossier snap-bot.
-5. Supprime l'ancienne version si elle existe.
+3. Active "Mode developpeur" (haut droite).
+4. Clique "Charger l'extension non empaquetee" et choisis le dossier snap-bot.
+5. Si une ancienne version existe, supprime-la d'abord.
 
 ## Utilisation
 1. Ouvre https://web.snapchat.com, connecte-toi.
-2. FERME les DevTools (Cmd+Option+J).
-3. Recharge la page (F5).
-4. Clique l'icone de l'extension.
-5. Ami cible : "snapscore" (deja par defaut).
-6. Nombre de Snaps : 3 pour tester.
-7. Clique Demarrer.
-8. Le bot fait tout : capture -> Envoyer a -> snapscore -> Envoyer -> boucle.
-9. Clique Stop quand tu veux arreter.
+2. FERME les DevTools (Cmd+Option+J). Sinon CDP ne peut pas s'attacher.
+3. Clique l'icone de l'extension.
+4. Ami cible : "snapscore" (deja par defaut).
+5. Nombre de Snaps : 3 pour tester.
+6. Clique Demarrer.
+7. Le bot fait tout : capture -> Envoyer a -> snapscore -> Envoyer -> boucle.
+8. Clique Stop pour arreter.
+
+## Journal
+Chaque etape est loggee avec un timestamp. Si erreur, clique "Copier" et colle le journal.
 
 ## Diagnostic
-Clique "Diagnostic" dans le popup pour voir si tous les selecteurs sont trouves.
+Clique "Diagnostic" dans le popup pour voir:
+- Le bouton capture trouve (position + taille)
+- Les boutons Envoyer a / Envoyer final / Telecharger
+- L'URL de la page
+- L'etat CDP
+
+## Si erreur CDP "Cannot attach"
+Les DevTools sont ouverts sur l'onglet. Ferme-les (Cmd+Option+J) et relance.
 
 ## Rappels
 - Un ban est definitif.
 - Teste avec un compte secondaire.
-- Les DevTools doivent etre FERMES pour que CDP fonctionne.
+- Les sessions longues (100+ snaps) peuvent etre limitees par le service worker.
 `;
 
 document.getElementById('manual').innerHTML = Object.keys(FILES).map(n =>
