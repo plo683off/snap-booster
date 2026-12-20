@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Snap Booster — générateur</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; background: #111; color: #eee; padding: 24px; max-width: 720px; margin: 0 auto; }
+  h2 { margin: 0 0 6px; color: #fffc00; font-size: 18px; }
+  p.sub { margin: 0 0 16px; color: #aaa; font-size: 13px; }
+  button { background: #fffc00; color: #111; border: 0; padding: 12px 18px; border-radius: 8px; font: 600 14px system-ui; cursor: pointer; }
+  button.sec { background: #2a2a2a; color: #eee; border: 1px solid #444; font-weight: 400; margin-left: 8px; }
+  #status { margin: 12px 0; font-size: 13px; color: #8f8; }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: #999; font-size: 13px; }
+  textarea { width: 100%; height: 110px; margin-top: 4px; background: #000; color: #8f8; font: 11px monospace; border: 1px solid #222; border-radius: 6px; }
+  .fname { color: #ccc; font-size: 12px; }
+</style>
+</head>
+<body>
+<h2>Snap Booster — dossier complet</h2>
+<p class="sub">L'archive contient les 7 fichiers de l'extension, prêts à charger dans Chrome.</p>
+
+<button id="dl">Télécharger snap-booster.zip</button>
+<button id="open" class="sec">Ouvrir dans un nouvel onglet</button>
+
+<div id="status"></div>
+
+<details>
+  <summary>Le téléchargement est bloqué ? Copie les fichiers à la main</summary>
+  <p style="font-size:12px;color:#999">Crée un dossier <code>snap-booster</code>, puis pour chaque fichier : nouveau fichier texte avec le nom exact, colle le contenu, enregistre.</p>
+  <div id="manual"></div>
+</details>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const FILES = {};
+
+FILES['manifest.json'] = `{
+  "manifest_version": 3,
+  "name": "Snap Booster",
+  "version": "1.1.0",
+  "description": "Automatise l'envoi de snaps sur Snapchat Web pour faire grimper le score.",
+  "permissions": ["storage", "activeTab", "tabs"],
+  "host_permissions": ["https://web.snapchat.com/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Snap Booster"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://web.snapchat.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
+`;
+
+FILES['content.js'] = `/* Snap Booster - content script */
+(() => {
+  if (window.__snapBooster) return;
+  window.__snapBooster = true;
+
+  const SEL = {
+    cameraBtn: ['button[aria-label="Camera"]', '[aria-label*="camera" i]', '[data-testid*="camera" i]'],
+    shutter: ['[aria-label*="capture" i]', '[aria-label*="take a snap" i]', '[data-testid*="shutter" i]', '[data-testid*="capture" i]'],
+    sendTo: ['[aria-label*="send to" i]', '[data-testid*="send-to" i]'],
+    search: ['input[placeholder*="search" i]', 'input[type="search"]', 'input[role="searchbox"]', '[contenteditable="true"][role="textbox"]', 'input'],
+    sendBtn: ['button[aria-label="Send"]', '[data-testid*="send-button" i]'],
+    close: ['[aria-label*="close" i]', '[data-testid*="close" i]']
+  };
+
+  const state = { running: false, stop: false, sent: 0, target: 0, errors: 0, log: [], cfg: null, rr: 0, picking: null };
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const rand = (a, b) => Math.floor(a + Math.random() * (b - a));
+  const toArr = v => (Array.isArray(v) ? v : typeof v === 'string' && v.trim() ? [v.trim()] : []);
+
+  function log(msg, isErr) {
+    state.log.push({ t: Date.now(), msg, isErr: !!isErr });
+    if (state.log.length > 150) state.log.shift();
+  }
+
+  function isVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  }
+
+  function findAnySync(selList) {
+    for (const s of toArr(selList)) {
+      try {
+        const el = [...document.querySelectorAll(s)].find(isVisible);
+        if (el) return el;
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function findByText(text, exact = true, scope = document) {
+    const target = text.toLowerCase();
+    const hits = [];
+    for (const el of scope.querySelectorAll('button,[role="button"],div,span,a,li')) {
+      if (!isVisible(el)) continue;
+      const t = (el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+      if (!t) continue;
+      if (exact ? t === target : t.startsWith(target)) hits.push(el);
+    }
+    hits.sort((a, b) => a.textContent.length - b.textContent.length);
+    return hits[0] || null;
+  }
+
+  async function waitFor(selList, text, timeout, scope) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      if (state.stop) return null;
+      const el = findAnySync(selList) || (text ? findByText(text, true, scope || document) : null);
+      if (el) return el;
+      await sleep(100);
+    }
+    return null;
+  }
+
+  function click(el) {
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const base = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...base, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent('mousedown', base));
+      el.dispatchEvent(new PointerEvent('pointerup', { ...base, pointerId: 1, isPrimary: true }));
+      el.dispatchEvent(new MouseEvent('mouseup', base));
+    } catch (e) {}
+    if (typeof el.click === 'function') { try { el.click(); } catch (e) {} }
+    else el.dispatchEvent(new MouseEvent('click', base));
+  }
+
+  function esc() {
+    for (const type of ['keydown', 'keyup']) {
+      document.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+    }
+  }
+
+  async function setInput(el, value) {
+    el.focus();
+    if (el.isContentEditable) {
+      el.textContent = value;
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
+    } else {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  function panelAround(input) {
+    let cur = input.parentElement;
+    for (let i = 0; i < 8 && cur && cur !== document.body; i++) {
+      if (cur.querySelectorAll('div,li,[role="button"]').length > 4) return cur;
+      cur = cur.parentElement;
+    }
+    return document;
+  }
+
+  function nextRecipient(cfg) {
+    const list = cfg.recipients.filter(Boolean);
+    if (!list.length) return '';
+    const n = list[state.rr % list.length];
+    state.rr++;
+    return n;
+  }
+
+  async function cleanup() {
+    const close = findAnySync(state.cfg.sel.close);
+    if (close) click(close);
+    esc(); await sleep(80); esc(); await sleep(80);
+  }
+
+  async function sendOne() {
+    const cfg = state.cfg;
+    await cleanup();
+    if (state.stop) return;
+
+    const cam = await waitFor(cfg.sel.cameraBtn, null, 4000);
+    if (!cam) throw new Error('bouton caméra introuvable');
+    click(cam);
+    await sleep(300);
+    if (state.stop) return;
+
+    const shutter = await waitFor(cfg.sel.shutter, null, 6000);
+    if (!shutter) throw new Error('bouton capture introuvable');
+    click(shutter);
+    await sleep(260);
+    if (state.stop) return;
+
+    const sendTo = await waitFor(cfg.sel.sendTo, 'Send To', 6000);
+    if (!sendTo) throw new Error('bouton "Send To" introuvable');
+    click(sendTo);
+    await sleep(260);
+
+    const input = await waitFor(cfg.sel.search, null, 4000);
+    if (!input) throw new Error('champ de recherche introuvable');
+
+    const who = nextRecipient(cfg);
+    if (!who) throw new Error('aucun destinataire configuré');
+    await setInput(input, who);
+    await sleep(400);
+
+    const scope = panelAround(input);
+    const friend = await waitFor([], who, 4000, scope);
+    if (!friend) throw new Error('ami "' + who + '" introuvable');
+    click(friend);
+    await sleep(220);
+
+    const sendBtn = await waitFor(cfg.sel.sendBtn, 'Send', 4000, scope);
+    if (!sendBtn) throw new Error('bouton envoyer introuvable');
+    click(sendBtn);
+    await sleep(240);
+  }
+
+  async function run(raw) {
+    state.cfg = { ...raw, sel: { ...SEL, ...(raw.sel || {}) } };
+    state.running = true; state.stop = false;
+    state.sent = 0; state.errors = 0; state.rr = 0;
+    state.target = raw.target;
+    log('Démarrage — objectif ' + raw.target);
+
+    while (!state.stop && state.sent < state.target) {
+      try {
+        await sendOne();
+        if (state.stop) break;
+        state.sent++;
+        log('Snap ' + state.sent + '/' + state.target);
+      } catch (e) {
+        state.errors++;
+        log('Erreur : ' + e.message, true);
+        try { await cleanup(); } catch (_) {}
+        if (state.errors > 15) { log("Trop d'erreurs, arrêt."); break; }
+      }
+      await sleep(rand(raw.minDelay, raw.maxDelay));
+    }
+    state.running = false;
+    try { await cleanup(); } catch (_) {}
+    log('Terminé — ' + state.sent + ' envoyés, ' + state.errors + ' erreurs');
+  }
+
+  let hoverBox = null;
+
+  function selectorFor(el) {
+    const aria = el.getAttribute('aria-label');
+    if (aria) return '[aria-label="' + aria.replace(/"/g, '\\\\"') + '"]';
+    const tid = el.dataset && el.dataset.testid;
+    if (tid) return '[data-testid="' + tid + '"]';
+    if (el.id) return '#' + CSS.escape(el.id);
+    const parts = [];
+    let cur = el;
+    while (cur && cur !== document.body && parts.length < 5) {
+      let part = cur.tagName.toLowerCase();
+      if (typeof cur.className === 'string' && cur.className.trim()) {
+        const cls = cur.className.trim().split(/\\s+/).filter(c => c.length < 30).slice(0, 2);
+        if (cls.length) part += '.' + cls.map(c => CSS.escape(c)).join('.');
+      }
+      const parent = cur.parentElement;
+      if (parent) {
+        const same = [...parent.children].filter(c => c.tagName === cur.tagName);
+        if (same.length > 1) part += ':nth-of-type(' + (same.indexOf(cur) + 1) + ')';
+      }
+      parts.unshift(part);
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ');
+  }
+
+  function onMove(e) {
+    if (!hoverBox || !e.target) return;
+    const r = e.target.getBoundingClientRect();
+    Object.assign(hoverBox.style, { top: r.top + 'px', left: r.left + 'px', width: r.width + 'px', height: r.height + 'px', display: 'block' });
+  }
+
+  function onClick(e) {
+    e.preventDefault(); e.stopPropagation();
+    const key = state.picking;
+    const sel = selectorFor(e.target);
+    stopPick();
+    chrome.runtime.sendMessage({ type: 'PICKED', key, selector: sel }).catch(() => {});
+  }
+
+  function startPick(key) {
+    state.picking = key;
+    hoverBox = document.createElement('div');
+    Object.assign(hoverBox.style, {
+      position: 'fixed', zIndex: 2147483647, pointerEvents: 'none',
+      border: '2px solid #00d4ff', background: 'rgba(0,212,255,.15)', borderRadius: '4px', display: 'none'
+    });
+    document.body.appendChild(hoverBox);
+    document.addEventListener('mousemove', onMove, true);
+    document.addEventListener('click', onClick, true);
+  }
+
+  function stopPick() {
+    state.picking = null;
+    document.removeEventListener('mousemove', onMove, true);
+    document.removeEventListener('click', onClick, true);
+    if (hoverBox) { hoverBox.remove(); hoverBox = null; }
+  }
+
+  function diagnose(sel) {
+    const out = {};
+    for (const k of Object.keys(sel)) {
+      const found = findAnySync(sel[k]);
+      out[k] = found ? 'OK (' + found.tagName.toLowerCase() + ')' : 'ABSENT';
+    }
+    const labels = [...document.querySelectorAll('[aria-label]')]
+      .filter(isVisible).slice(0, 40)
+      .map(e => e.tagName.toLowerCase() + ' → ' + e.getAttribute('aria-label'));
+    const tids = [...document.querySelectorAll('[data-testid]')]
+      .filter(isVisible).slice(0, 40)
+      .map(e => e.getAttribute('data-testid'));
+    return { selectors: out, labels, testids: tids };
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _s, reply) => {
+    if (msg.type === 'START') { run(msg.config); reply({ ok: true }); }
+    else if (msg.type === 'STOP') { state.stop = true; reply({ ok: true }); }
+    else if (msg.type === 'STATUS') reply({ running: state.running, sent: state.sent, target: state.target, errors: state.errors, log: state.log });
+    else if (msg.type === 'PICK') { startPick(msg.key); reply({ ok: true }); }
+    else if (msg.type === 'TEST') reply(diagnose({ ...SEL, ...(msg.sel || {}) }));
+    return true;
+  });
+})();
+`;
+
+FILES['popup.html'] = `<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1>Snap Booster</h1>
+
+  <label>Nombre de snaps
+    <input id="target" type="number" min="1" max="2000" value="50">
+  </label>
+
+  <div class="row">
+    <label>Délai min (ms)
+      <input id="minDelay" type="number" min="50" max="10000" value="200">
+    </label>
+    <label>Délai max (ms)
+      <input id="maxDelay" type="number" min="50" max="10000" value="400">
+    </label>
+  </div>
+
+  <label>Destinataires (pseudos, séparés par des virgules)
+    <textarea id="recipients" rows="2" placeholder="pseudo1, pseudo2"></textarea>
+  </label>
+
+  <div class="row">
+    <button id="start" class="primary">Démarrer</button>
+    <button id="stop" disabled>Stop</button>
+  </div>
+
+  <div id="progress">0 / 0</div>
+  <div id="log"></div>
+
+  <details>
+    <summary>Sélecteurs (si Snapchat change son interface)</summary>
+    <div class="selrow"><span>Caméra</span><input id="sel_cameraBtn"><button data-pick="cameraBtn">📍</button></div>
+    <div class="selrow"><span>Déclencheur</span><input id="sel_shutter"><button data-pick="shutter">📍</button></div>
+    <div class="selrow"><span>Send To</span><input id="sel_sendTo"><button data-pick="sendTo">📍</button></div>
+    <div class="selrow"><span>Recherche</span><input id="sel_search"><button data-pick="search">📍</button></div>
+    <div class="selrow"><span>Envoyer</span><input id="sel_sendBtn"><button data-pick="sendBtn">📍</button></div>
+    <button id="test">Diagnostic</button>
+  </details>
+
+  <script src="popup.js"><\/script>
+</body>
+</html>
+`;
+
+FILES['popup.css'] = `body { width: 330px; margin: 0; padding: 12px; font: 13px/1.4 system-ui, sans-serif; background: #111; color: #eee; }
+h1 { font-size: 15px; margin: 0 0 10px; color: #fffc00; }
+label { display: block; margin-bottom: 8px; color: #bbb; font-size: 12px; }
+input, textarea { width: 100%; box-sizing: border-box; margin-top: 3px; background: #1e1e1e; border: 1px solid #333; color: #eee; border-radius: 6px; padding: 6px; font: inherit; }
+.row { display: flex; gap: 8px; }
+.row > * { flex: 1; }
+button { flex: 1; padding: 8px; border-radius: 6px; cursor: pointer; background: #2a2a2a; color: #eee; border: 1px solid #444; font: inherit; }
+button.primary { background: #fffc00; color: #111; border-color: #fffc00; font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+#progress { margin: 10px 0 4px; font-weight: 600; color: #fffc00; }
+#log { height: 110px; overflow-y: auto; background: #000; border: 1px solid #222; border-radius: 6px; padding: 6px; font: 11px/1.35 monospace; color: #8f8; }
+#log .err { color: #f77; }
+details { margin-top: 10px; font-size: 12px; color: #999; }
+.selrow { display: flex; align-items: center; gap: 4px; margin: 4px 0; }
+.selrow span { width: 78px; flex: none; }
+.selrow input { flex: 1; font-size: 11px; }
+.selrow button { flex: none; width: 30px; padding: 4px; }
+#test { margin-top: 8px; width: 100%; }
+`;
+
+FILES['popup.js'] = `const $ = id => document.getElementById(id);
+const KEYS = ['cameraBtn', 'shutter', 'sendTo', 'search', 'sendBtn'];
+let timer = null;
+
+const activeTab = async () => (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+
+async function send(tabId, msg) {
+  try { return await chrome.tabs.sendMessage(tabId, msg); }
+  catch (e) { return { __error: 'Recharge la page Snapchat (F5) puis réessaie.' }; }
+}
+
+async function load() {
+  const d = await chrome.storage.local.get(null);
+  $('target').value = d.target ?? 50;
+  $('minDelay').value = d.minDelay ?? 200;
+  $('maxDelay').value = d.maxDelay ?? 400;
+  $('recipients').value = d.recipients ? d.recipients.join(', ') : '';
+  const sel = d.sel || {};
+  KEYS.forEach(k => { $('sel_' + k).value = sel[k] || ''; });
+}
+
+function collect() {
+  const sel = {};
+  KEYS.forEach(k => { const v = $('sel_' + k).value.trim(); if (v) sel[k] = v; });
+  return {
+    target: Math.max(1, parseInt($('target').value, 10) || 1),
+    minDelay: Math.max(50, parseInt($('minDelay').value, 10) || 200),
+    maxDelay: Math.max(60, parseInt($('maxDelay').value, 10) || 400),
+    recipients: $('recipients').value.split(',').map(s => s.trim()).filter(Boolean),
+    sel
+  };
+}
+
+function render(s) {
+  $('progress').textContent = s.sent + ' / ' + s.target;
+  const box = $('log');
+  box.innerHTML = '';
+  s.log.slice(-60).forEach(l => {
+    const d = document.createElement('div');
+    if (l.isErr) d.className = 'err';
+    d.textContent = l.msg;
+    box.appendChild(d);
+  });
+  box.scrollTop = box.scrollHeight;
+  $('start').disabled = s.running;
+  $('stop').disabled = !s.running;
+}
+
+async function poll() {
+  const tab = await activeTab();
+  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) { $('progress').textContent = 'Ouvre web.snapchat.com'; return; }
+  const s = await send(tab.id, { type: 'STATUS' });
+  if (s && !s.__error) render(s);
+}
+
+$('start').addEventListener('click', async () => {
+  const cfg = collect();
+  await chrome.storage.local.set(cfg);
+  if (!cfg.recipients.length) { $('progress').textContent = 'Ajoute au moins un destinataire'; return; }
+  const tab = await activeTab();
+  if (!tab || !/web\\.snapchat\\.com/.test(tab.url || '')) { $('progress').textContent = "Ouvre web.snapchat.com d'abord"; return; }
+  const r = await send(tab.id, { type: 'START', config: cfg });
+  if (r && r.__error) $('progress').textContent = r.__error;
+  clearInterval(timer);
+  timer = setInterval(poll, 400);
+  poll();
+});
+
+$('stop').addEventListener('click', async () => {
+  const tab = await activeTab();
+  if (tab) await send(tab.id, { type: 'STOP' });
+});
+
+$('test').addEventListener('click', async () => {
+  const tab = await activeTab();
+  if (!tab) return;
+  const r = await send(tab.id, { type: 'TEST', sel: collect().sel });
+  if (!r || r.__error) { $('progress').textContent = (r && r.__error) || 'Erreur'; return; }
+  $('progress').textContent = Object.entries(r.selectors).map(([k, v]) => k + ': ' + v).join(' | ');
+  console.log('aria-labels visibles :', r.labels);
+  console.log('data-testid visibles :', r.testids);
+});
+
+document.querySelectorAll('[data-pick]').forEach(b => {
+  b.addEventListener('click', async () => {
+    const tab = await activeTab();
+    if (!tab) return;
+    await send(tab.id, { type: 'PICK', key: b.dataset.pick });
+    $('progress').textContent = "Clique l'élément sur la page…";
+  });
+});
+
+chrome.runtime.onMessage.addListener(msg => {
+  if (msg.type === 'PICKED') {
+    const input = $('sel_' + msg.key);
+    if (input) input.value = msg.selector;
+    $('progress').textContent = 'Sélecteur enregistré';
+  }
+});
+
+load();
+setInterval(poll, 900);
+`;
+
+FILES['README.md'] = `# Snap Booster
+
+Automatise l'envoi de snaps en boucle sur Snapchat Web (PC).
+
+## Installation
+1. Decompresse l'archive dans un dossier.
+2. Va sur chrome://extensions
+3. Active "Mode developpeur" (en haut a droite).
+4. Clique "Charger l'extension non empaquetee" et choisis le dossier snap-booster.
+
+## Utilisation
+1. Ouvre https://web.snapchat.com et connecte-toi.
+2. Autorise la camera.
+3. Recharge la page (F5).
+4. Clique l'icone de l'extension, mets tes pseudos destinataires et l'objectif.
+5. Demarrer. Ne change pas d'onglet pendant l'envoi.
+
+## Reglages
+- Rapide : delais 150 / 250 ms. En pratique compte ~1 snap/seconde, pas 5.
+- Snapchat a des limites quotidiennes : au-dela de ~500 snaps/jour, ca peut caler.
+- Le score monte de facon fiable seulement si le destinataire ouvre le snap.
+- Envoie a 2-3 amis en rotation plutot qu'a un seul.
+
+## Si ca casse
+Snapchat modifie son interface regulierement. Ouvre les options de selecteurs,
+clique l'epingle a cote du champ concerne, puis reclique l'element reel sur la page.
+Le bouton Diagnostic liste les elements detectes dans la console.
+`;
+
+document.getElementById('manual').innerHTML = Object.keys(FILES).map(n =>
+  '<details style="margin:6px 0"><summary class="fname">' + n + '</summary>' +
+  '<textarea readonly>' + FILES[n].replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</textarea></details>'
+).join('');
+
+const status = document.getElementById('status');
+let lastUrl = null;
+
+async function build() {
+  const zip = new JSZip();
+  Object.keys(FILES).forEach(n => zip.file(n, FILES[n]));
+  return await zip.generateAsync({ type: 'blob' });
+}
+
+document.getElementById('dl').addEventListener('click', async () => {
+  status.textContent = 'Construction...';
+  try {
+    const blob = await build();
+    lastUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = lastUrl;
+    a.download = 'snap-booster.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    status.textContent = 'Archive generee. Si rien ne se telecharge, utilise "Ouvrir dans un nouvel onglet".';
+  } catch (e) {
+    status.textContent = 'Erreur : ' + e.message;
+  }
+});
+
+document.getElementById('open').addEventListener('click', async () => {
+  try {
+    if (!lastUrl) {
+      const blob = await build();
+      lastUrl = URL.createObjectURL(blob);
+    }
+    window.open(lastUrl, '_blank');
+    status.textContent = "Ouvert. Si l'onglet affiche du binaire, fais Ctrl+S pour enregistrer.";
+  } catch (e) {
+    status.textContent = 'Erreur : ' + e.message;
+  }
+});
+</script>
+</body>
+</html>
