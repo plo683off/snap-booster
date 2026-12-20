@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<title>Snap Bot v2 — générateur</title>
+<title>Snap Bot v3 — générateur</title>
 <style>
   body { font: 14px/1.5 system-ui, sans-serif; background: #0a0a0a; color: #eee; padding: 24px; max-width: 720px; margin: 0 auto; }
   h2 { margin: 0 0 6px; color: #fffc00; font-size: 18px; }
@@ -17,8 +17,8 @@
 </style>
 </head>
 <body>
-<h2>Snap Bot v2 — dossier complet</h2>
-<p class="sub">Design refait, journal clair, capture auto via CDP, diagnostic complet. 7 fichiers.</p>
+<h2>Snap Bot v3 — dossier complet</h2>
+<p class="sub">Flow validé : CDP capture (52×52) → Envoyer à → snapscore → Envoyer → boucle. Sans pause de cycle.</p>
 
 <button id="dl">Télécharger snap-bot.zip</button>
 <button id="open" class="sec">Ouvrir dans un nouvel onglet</button>
@@ -38,8 +38,8 @@ const FILES = {};
 FILES['manifest.json'] = `{
   "manifest_version": 3,
   "name": "Snap Bot",
-  "version": "2.0.0",
-  "description": "Envoie tes Snaps automatiquement via CDP (capture trusted).",
+  "version": "3.0.0",
+  "description": "Envoie tes Snaps automatiquement via CDP.",
   "permissions": ["storage", "tabs", "activeTab", "debugger"],
   "host_permissions": ["https://web.snapchat.com/*"],
   "background": {
@@ -59,7 +59,7 @@ FILES['manifest.json'] = `{
 }
 `;
 
-FILES['background.js'] = `// Background service worker — gere les clics CDP (events "trusted")
+FILES['background.js'] = `// Background — gere les clics CDP (events "trusted")
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (!sender.tab) { reply({ error: 'no tab' }); return; }
@@ -77,23 +77,13 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     cdpClick(tabId, msg.x, msg.y).then(reply).catch(e => reply({ error: e.message }));
     return true;
   }
-  if (msg.type === 'CDP_STATUS') {
-    chrome.debugger.getTargets((targets) => {
-      const attached = targets.some(t => t.tabId === tabId && t.attached);
-      reply({ attached });
-    });
-    return true;
-  }
 });
 
 function attachDebugger(tabId) {
   return new Promise((resolve, reject) => {
     chrome.debugger.attach({ tabId }, '1.3', () => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else {
-        resolve({ ok: true });
-      }
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve({ ok: true });
     });
   });
 }
@@ -121,14 +111,11 @@ async function cdpClick(tabId, x, y) {
 
 function sendCommand(tabId, method, params) {
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('CDP timeout')), 5000);
-    chrome.debugger.sendCommand({ tabId }, method, params, (result) => {
-      clearTimeout(timeout);
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else {
-        resolve(result);
-      }
+    const t = setTimeout(() => reject(new Error('CDP timeout')), 5000);
+    chrome.debugger.sendCommand({ tabId }, method, params, (r) => {
+      clearTimeout(t);
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+      else resolve(r);
     });
   });
 }
@@ -136,102 +123,116 @@ function sendCommand(tabId, method, params) {
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 `;
 
-FILES['content.js'] = `// Snap Bot - Content Script v2
-// Capture auto via CDP + fallback manuel.
+FILES['content.js'] = `// Snap Bot v3 — Flow: CDP capture (52x52) -> Envoyer a -> snapscore -> Envoyer -> loop
+// Sans pause de cycle — l'utilisateur controle avec le bouton Stop.
 
 (() => {
   if (window.__snapBot) return;
   window.__snapBot = true;
 
-  const DEFAULT_SEL = {
-    sendToBtn:       'button.fGS78.eKaL7.Bnaur',
-    downloadBtn:     'button[title="Telecharger votre Snap"], button[title="Télécharger votre Snap"]',
-    closePreviewBtn: 'button.xHw7V.T0LP0.STlkX',
-    friendItem:      'li'
-  };
-
   const state = {
     running: false, stop: false, sent: 0, target: 0, errors: 0,
-    log: [], cfg: null, sel: DEFAULT_SEL, cdpReady: false, captureStrategy: null
+    log: [], cfg: null, cdpReady: false
   };
 
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const rand = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
-  const now = () => Date.now();
 
   function log(msg, level) {
     const lvl = level || 'info';
-    state.log.push({ t: now(), msg, lvl });
+    state.log.push({ t: Date.now(), msg, lvl });
     if (state.log.length > 300) state.log.shift();
     console.log('[SnapBot]', lvl.toUpperCase(), msg);
   }
 
-  function el(sel) {
-    try { return document.querySelector(sel); } catch (e) { return null; }
-  }
-  const findSendToBtn    = () => el(state.sel.sendToBtn);
-  const findDownloadBtn  = () => el(state.sel.downloadBtn);
-  const findClosePreview = () => el(state.sel.closePreviewBtn);
+  // ===== FINDERS =====
 
-  // ===== Capture button finder (multiple strategies) =====
+  // Capture = div ~52x52, bottom-center
   function findCaptureButton() {
-    const labelPatterns = [
-      'button[aria-label*="Take a Snap" i]',
-      'button[aria-label*="Take Snap" i]',
-      'button[aria-label*="Prendre" i]',
-      'button[aria-label*="Capture" i]',
-      'button[aria-label*="Shutter" i]',
-      'button[aria-label*="photo" i]',
-      'button[title*="Capture" i]',
-      'button[title*="Prendre" i]',
-      'button[data-testid*="capture" i]',
-      'button[data-testid*="shutter" i]'
-    ];
-    for (const s of labelPatterns) {
-      try {
-        const btns = document.querySelectorAll(s);
-        for (const b of btns) {
-          const r = b.getBoundingClientRect();
-          if (r.width > 20 && r.height > 20 && r.width < 200 && r.height < 200) {
-            if (state.captureStrategy !== 'label:' + s) {
-              state.captureStrategy = 'label:' + s;
-              log('Capture trouvé (label) → ' + s, 'ok');
-            }
-            return b;
-          }
-        }
-      } catch (e) {}
-    }
-
-    // Geometric heuristic
     const w = window.innerWidth, h = window.innerHeight;
-    const candidates = [...document.querySelectorAll('button, [role="button"]')].filter(b => {
-      const r = b.getBoundingClientRect();
-      if (r.width < 35 || r.width > 90) return false;
-      if (Math.abs(r.width - r.height) > 15) return false;
+    const candidates = [...document.querySelectorAll('div, button')].filter(el => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 45 || r.width > 65) return false;
+      if (Math.abs(r.width - r.height) > 8) return false;
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
       if (Math.abs(cx - w / 2) > w * 0.15) return false;
-      if (cy < h * 0.7) return false;
+      if (cy < h * 0.65) return false;
       return true;
     });
     candidates.sort((a, b) => {
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      return rb.width - ra.width;
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      if (a.tagName === 'DIV' && b.tagName !== 'DIV') return -1;
+      if (a.tagName !== 'DIV' && b.tagName === 'DIV') return 1;
+      return rb.top - ra.top;
     });
-    if (candidates[0]) {
-      if (state.captureStrategy !== 'geo') {
-        state.captureStrategy = 'geo';
-        const r = candidates[0].getBoundingClientRect();
-        log('Capture trouvé (geo) → (' + Math.round(r.left+r.width/2) + ',' + Math.round(r.top+r.height/2) + ') ' + Math.round(r.width) + 'px', 'ok');
-      }
-      return candidates[0];
+    return candidates[0] || null;
+  }
+
+  // "Envoyer à" — button.YatIx (fGS78) text = "Envoyer à"
+  function findSendToBtn() {
+    for (const b of document.querySelectorAll('button.fGS78, button.YatIx')) {
+      const t = (b.textContent || '').trim();
+      if (/^envoyer\\s*à/i.test(t)) return b;
     }
     return null;
   }
 
-  // ===== CDP helpers =====
+  // Final "Envoyer" — button.YatIx text = "Envoyer" ou "Envoyer (1)"
+  function findFinalSendButton() {
+    for (const b of document.querySelectorAll('button.fGS78, button.YatIx')) {
+      const t = (b.textContent || '').trim();
+      if (/^envoyer$/i.test(t) || /^envoyer\\s*\\(\\d+\\)$/i.test(t)) return b;
+    }
+    return null;
+  }
+
+  // Preview signal: bouton "Télécharger"
+  function findDownloadBtn() {
+    return document.querySelector('button[title*="élécharger" i], button[title*="ownload" i]');
+  }
+
+  // Fermer l'aperçu
+  function findClosePreview() {
+    for (const b of document.querySelectorAll('button')) {
+      const t = b.title || b.getAttribute('title') || '';
+      if (/ferme.*aperçu|close.*preview/i.test(t)) return b;
+    }
+    return null;
+  }
+
+  // Ami dans la liste (par textContent)
+  function findFriend(name) {
+    const target = (name || '').toLowerCase().trim();
+    if (!target) return null;
+    for (const li of document.querySelectorAll('li')) {
+      const txt = (li.textContent || '').toLowerCase();
+      if (!txt.includes(target)) continue;
+      const r = li.getBoundingClientRect();
+      if (r.height > 20) return li;
+    }
+    return null;
+  }
+
+  // ===== CLICK =====
+  function click(el) {
+    if (!el) return;
+    try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
+    const r = el.getBoundingClientRect();
+    const base = {
+      bubbles: true, cancelable: true, view: window,
+      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2
+    };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      el.dispatchEvent(new MouseEvent('mousedown', base));
+      el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
+      el.dispatchEvent(new MouseEvent('mouseup', base));
+      el.dispatchEvent(new MouseEvent('click', base));
+    } catch (e) {}
+    if (typeof el.click === 'function') { try { el.click(); } catch (e) {} }
+  }
+
   function cdpSend(type, payload) {
     return new Promise((resolve) => {
       chrome.runtime.sendMessage(Object.assign({ type }, payload || {}), (resp) => {
@@ -241,54 +242,14 @@ FILES['content.js'] = `// Snap Bot - Content Script v2
     });
   }
 
-  // ===== Friend + Send button finders =====
-  function findFriend(name) {
-    const target = (name || '').toLowerCase().trim();
-    const items = document.querySelectorAll(state.sel.friendItem);
-    for (const li of items) {
-      const txt = (li.textContent || '').trim().toLowerCase();
-      if (txt === target) return li;
-      if (txt.startsWith(target) && !/[a-z0-9]/.test(txt[target.length] || '')) return li;
-    }
-    return null;
-  }
-
-  function findFinalSendButton() {
-    for (const b of document.querySelectorAll('button')) {
-      const t = (b.textContent || '').trim();
-      if (/^envoyer$/i.test(t) || /^envoyer\\s*\\(\\d+\\)$/i.test(t)) return b;
-    }
-    return null;
-  }
-
-  // ===== Synthetic click for non-capture buttons =====
-  function click(element) {
-    if (!element) return;
-    const r = element.getBoundingClientRect();
-    const base = {
-      bubbles: true, cancelable: true, view: window,
-      clientX: r.left + r.width / 2, clientY: r.top + r.height / 2
-    };
-    try {
-      element.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
-      element.dispatchEvent(new MouseEvent('mousedown', base));
-      element.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { pointerId: 1, isPrimary: true })));
-      element.dispatchEvent(new MouseEvent('mouseup', base));
-    } catch (e) {}
-    if (typeof element.click === 'function') {
-      try { element.click(); } catch (e) {}
-    }
-  }
-
-  async function waitFor(fn, timeout, label) {
+  async function waitFor(fn, timeout) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
       if (state.stop) return null;
       const f = fn();
       if (f) return f;
-      await sleep(200);
+      await sleep(150);
     }
-    if (label) log('Timeout attente: ' + label, 'warn');
     return null;
   }
 
@@ -297,102 +258,98 @@ FILES['content.js'] = `// Snap Bot - Content Script v2
     while (Date.now() < end) {
       if (state.stop) return true;
       if (!fn()) return true;
-      await sleep(200);
+      await sleep(150);
     }
     return false;
   }
 
-  // ===== One send cycle =====
+  // ===== ONE CYCLE =====
   async function sendOne() {
     const cfg = state.cfg;
-    const target = cfg.target || 'SNAPSCORE208808';
-    const [sMin, sMax] = cfg.stepDelay || [800, 2000];
+    const target = cfg.target || 'snapscore';
+    const [sMin, sMax] = cfg.stepDelay || [400, 800];
 
-    // 1. Trigger capture
-    const captureBtn = findCaptureButton();
-    if (!captureBtn) {
-      log('Bouton capture introuvable → clique MANUELLEMENT sur le bouton rond', 'warn');
-    } else if (!state.cdpReady) {
-      log('CDP non prêt → clique MANUELLEMENT sur le bouton rond', 'warn');
-    } else {
-      const r = captureBtn.getBoundingClientRect();
-      const cx = Math.round(r.left + r.width / 2);
-      const cy = Math.round(r.top + r.height / 2);
-      log('CDP click capture à (' + cx + ',' + cy + ')');
-      const res = await cdpSend('CDP_CLICK', { x: cx, y: cy });
-      if (res.error) log('CDP erreur: ' + res.error, 'err');
+    // 1. Capture via CDP — double clic
+    const cap = findCaptureButton();
+    if (!cap) throw new Error('bouton capture introuvable');
+    const r = cap.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
+    log('CDP capture (' + cx + ',' + cy + ')');
+
+    const c1 = await cdpSend('CDP_CLICK', { x: cx, y: cy });
+    if (c1.error) log('CDP erreur: ' + c1.error, 'err');
+    await sleep(400);
+
+    // Si l'aperçu n'est pas apparu, 2e clic
+    if (!findDownloadBtn()) {
+      const c2 = await cdpSend('CDP_CLICK', { x: cx, y: cy });
+      if (c2.error) log('CDP erreur 2: ' + c2.error, 'err');
+      await sleep(400);
     }
 
-    // 2. Wait for preview (3s auto, then fallback manual)
+    // 2. Attente aperçu
     log("Attente de l'aperçu...");
-    let preview = await waitFor(findDownloadBtn, 3000);
-    if (!preview) {
-      log('Aperçu pas déclenché → prends la photo MANUELLEMENT', 'warn');
-      preview = await waitFor(findDownloadBtn, cfg.captureTimeout || 15 * 60 * 1000, 'capture manuelle');
-      if (!preview) throw new Error('Timeout capture');
-    }
+    const preview = await waitFor(findDownloadBtn, cfg.captureTimeout || 15000);
+    if (!preview) throw new Error('aperçu pas apparu');
     log('Aperçu détecté', 'ok');
-    await sleep(300);
+    await sleep(200);
 
-    // 3. Click "Envoyer à"
-    const sendTo = await waitFor(findSendToBtn, 5000, 'Envoyer à');
+    // 3. "Envoyer à"
+    const sendTo = await waitFor(findSendToBtn, 5000);
     if (!sendTo) throw new Error('"Envoyer à" introuvable');
     click(sendTo);
     log('→ Envoyer à');
     await sleep(rand(sMin, sMax));
 
-    // 4. Select friend
-    const friend = await waitFor(() => findFriend(target), 6000, target);
+    // 4. Sélection ami
+    const friend = await waitFor(() => findFriend(target), 5000);
     if (!friend) throw new Error('"' + target + '" introuvable dans la liste');
-    friend.scrollIntoView({ block: 'center' });
-    await sleep(300);
     click(friend);
     log('→ ' + target + ' sélectionné', 'ok');
     await sleep(rand(sMin, sMax));
 
-    // 5. Final send button
-    const finalBtn = await waitFor(findFinalSendButton, 5000, 'Envoyer');
+    // 5. "Envoyer" final
+    const finalBtn = await waitFor(findFinalSendButton, 5000);
     if (!finalBtn) throw new Error('Bouton "Envoyer" introuvable');
     if (finalBtn.disabled) throw new Error('Bouton "Envoyer" désactivé');
     click(finalBtn);
     log('→ Envoyé', 'ok');
-    await sleep(1500);
+    await sleep(600);
 
-    await waitForGone(findDownloadBtn, 20000);
+    // 6. Attente retour caméra
+    await waitForGone(findDownloadBtn, 8000);
   }
 
-  // ===== Main loop =====
+  // ===== MAIN LOOP =====
   async function run(cfg) {
     state.cfg = cfg;
-    state.sel = Object.assign({}, DEFAULT_SEL, cfg.sel || {});
     state.running = true;
     state.stop = false;
     state.sent = 0;
     state.errors = 0;
-    state.captureStrategy = null;
     state.target = cfg.target_count;
 
-    log('Démarrage — objectif ' + cfg.target_count + ' snaps vers ' + cfg.target, 'ok');
+    log('Démarrage — objectif ' + cfg.target_count + ' snaps vers "' + cfg.target + '"', 'ok');
 
-    // Attach CDP
     log('Attachement du debugger Chrome...');
     const attachRes = await cdpSend('CDP_ATTACH');
     if (attachRes.error) {
       state.cdpReady = false;
       log('Attach échoué: ' + attachRes.error, 'err');
-      log('→ FERME les DevTools (Cmd+Option+J) et relance', 'warn');
-      log('→ Sinon, capture MANUELLE obligatoire', 'warn');
-    } else {
-      state.cdpReady = true;
-      log('Debugger attaché — capture automatique active', 'ok');
+      log('→ FERME les DevTools (Cmd+Option+J) et relance', 'err');
+      state.running = false;
+      return;
     }
+    state.cdpReady = true;
+    log('CDP attaché — capture auto active', 'ok');
 
     while (!state.stop && state.sent < state.target) {
       try {
         await sendOne();
         if (state.stop) break;
         state.sent++;
-        log('✅ Snap #' + state.sent + ' envoyé (' + state.sent + '/' + state.target + ')', 'ok');
+        log('✅ Snap #' + state.sent + '/' + state.target + ' envoyé', 'ok');
       } catch (e) {
         if (state.stop) break;
         state.errors++;
@@ -401,16 +358,15 @@ FILES['content.js'] = `// Snap Bot - Content Script v2
           const c = findClosePreview();
           if (c) click(c);
         } catch (_) {}
-        if (state.errors > 10) { log('Trop d\\'erreurs, arrêt.', 'err'); break; }
+        if (state.errors > 15) { log("Trop d'erreurs, arrêt", 'err'); break; }
       }
-      const [cMin, cMax] = cfg.cycleDelay || [3000, 8000];
-      const d = rand(cMin, cMax);
-      log('Pause ' + (d / 1000).toFixed(1) + 's');
-      await sleep(d);
+      const [cMin, cMax] = cfg.cycleDelay || [100, 300];
+      await sleep(rand(cMin, cMax));
     }
 
     state.running = false;
-    log('Terminé — ' + state.sent + ' envoyés, ' + state.errors + ' erreurs', state.errors > 0 ? 'warn' : 'ok');
+    log('Terminé — ' + state.sent + ' envoyés, ' + state.errors + ' erreurs',
+        state.errors > 0 ? 'warn' : 'ok');
 
     if (state.cdpReady) {
       await cdpSend('CDP_DETACH');
@@ -418,46 +374,31 @@ FILES['content.js'] = `// Snap Bot - Content Script v2
     }
   }
 
-  // ===== Message handler =====
+  // ===== MESSAGES =====
   chrome.runtime.onMessage.addListener((msg, _s, reply) => {
     if (msg.type === 'START') { run(msg.config); reply({ ok: true }); }
     else if (msg.type === 'STOP') { state.stop = true; reply({ ok: true }); }
     else if (msg.type === 'STATUS') {
       reply({
         running: state.running, sent: state.sent, target: state.target,
-        errors: state.errors, log: state.log.slice(-80),
-        cdpReady: state.cdpReady, captureStrategy: state.captureStrategy
+        errors: state.errors, log: state.log.slice(-80), cdpReady: state.cdpReady
       });
     }
     else if (msg.type === 'DIAG') {
-      const buttons = [...document.querySelectorAll('button, [role="button"]')]
-        .filter(b => {
-          const r = b.getBoundingClientRect();
-          return r.width > 5 && r.height > 5;
-        })
-        .map(b => {
-          const r = b.getBoundingClientRect();
-          return {
-            tag: b.tagName.toLowerCase(),
-            class: (b.className || '').toString().slice(0, 50),
-            aria: b.getAttribute('aria-label') || '',
-            title: b.title || '',
-            text: (b.textContent || '').trim().slice(0, 30),
-            pos: Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2),
-            size: Math.round(r.width) + 'x' + Math.round(r.height)
-          };
-        })
-        .slice(0, 60);
+      const cap = findCaptureButton();
+      const capR = cap ? cap.getBoundingClientRect() : null;
       reply({
+        captureBtn: cap ? {
+          tag: cap.tagName.toLowerCase(),
+          pos: capR ? Math.round(capR.left + capR.width/2) + ',' + Math.round(capR.top + capR.height/2) : '',
+          size: capR ? Math.round(capR.width) + 'x' + Math.round(capR.height) : ''
+        } : 'ABSENT',
         sendToBtn: !!findSendToBtn(),
+        finalBtn: !!findFinalSendButton(),
         downloadBtn: !!findDownloadBtn(),
-        closePreviewBtn: !!findClosePreview(),
-        captureBtn: !!findCaptureButton(),
-        captureStrategy: state.captureStrategy,
-        friendItems: document.querySelectorAll(state.sel.friendItem).length,
-        cdpReady: state.cdpReady,
-        viewport: window.innerWidth + 'x' + window.innerHeight,
-        buttons
+        closePreview: !!findClosePreview(),
+        friendFound: !!findFriend(state.cfg ? state.cfg.target : 'snapscore'),
+        viewport: window.innerWidth + 'x' + window.innerHeight
       });
     }
     return true;
@@ -476,42 +417,18 @@ FILES['popup.html'] = `<!DOCTYPE html>
   <header>
     <span class="logo">👻</span>
     <h1>Snap Bot</h1>
-    <span class="version">v2.0</span>
+    <span class="version">v3.0</span>
   </header>
 
   <div class="card">
-    <div class="card-title">Configuration</div>
+    <div class="card-title">Cible</div>
     <div class="field">
-      <label>Destinataire</label>
-      <input id="target" type="text" value="SNAPSCORE208808" placeholder="Username">
+      <label>Nom de l'ami (dans la liste)</label>
+      <input id="target" type="text" value="snapscore" placeholder="snapscore">
     </div>
     <div class="field">
       <label>Nombre de Snaps</label>
       <input id="target_count" type="number" min="1" max="1000" value="3">
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="card-title">Délais (ms)</div>
-    <div class="row">
-      <div class="field">
-        <label>Étape min</label>
-        <input id="stepMin" type="number" min="200" value="800">
-      </div>
-      <div class="field">
-        <label>Étape max</label>
-        <input id="stepMax" type="number" min="200" value="2000">
-      </div>
-    </div>
-    <div class="row">
-      <div class="field">
-        <label>Cycle min</label>
-        <input id="cycleMin" type="number" min="1000" value="3000">
-      </div>
-      <div class="field">
-        <label>Cycle max</label>
-        <input id="cycleMax" type="number" min="1000" value="8000">
-      </div>
     </div>
   </div>
 
@@ -540,7 +457,7 @@ FILES['popup.html'] = `<!DOCTYPE html>
   </div>
 
   <details style="margin-top: 10px;">
-    <summary>🔧 Diagnostic avancé</summary>
+    <summary>🔧 Diagnostic</summary>
     <button id="diag" class="diag-btn">🔍 Lancer le diagnostic</button>
     <pre id="diagOut">Clique pour vérifier les sélecteurs</pre>
   </details>
@@ -575,10 +492,7 @@ body {
 .app { padding: 14px; }
 
 header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
+  display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
 }
 
 header .logo { font-size: 18px; }
@@ -594,45 +508,27 @@ header .version { font-size: 10px; color: var(--muted); margin-left: auto; }
 }
 
 .card-title {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.8px;
-  color: var(--muted);
-  margin-bottom: 8px;
+  font-size: 10px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.8px; color: var(--muted); margin-bottom: 8px;
 }
 
 .field { margin-bottom: 8px; }
 .field:last-child { margin-bottom: 0; }
 .field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
 .field input {
-  width: 100%;
-  padding: 7px 9px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  box-sizing: border-box;
+  width: 100%; padding: 7px 9px; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 6px;
+  color: var(--text); font: inherit; font-size: 12px; box-sizing: border-box;
 }
 .field input:focus { outline: none; border-color: var(--accent); }
 
-.row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-
 .controls {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  margin-bottom: 10px;
+  display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px;
 }
 
 button {
-  padding: 9px 12px;
-  border: none;
-  border-radius: 8px;
-  font: 600 12px system-ui, sans-serif;
-  cursor: pointer;
+  padding: 9px 12px; border: none; border-radius: 8px;
+  font: 600 12px system-ui, sans-serif; cursor: pointer;
   transition: all 0.15s ease;
 }
 
@@ -640,55 +536,35 @@ button.primary { background: var(--accent); color: #000; }
 button.primary:hover:not(:disabled) { filter: brightness(1.15); transform: translateY(-1px); }
 
 button.danger {
-  background: #3a1f1f;
-  color: var(--error);
-  border: 1px solid #4a2828;
+  background: #3a1f1f; color: var(--error); border: 1px solid #4a2828;
 }
 button.danger:hover:not(:disabled) { background: #4a2828; }
 
 button:disabled { opacity: 0.35; cursor: not-allowed; }
 
 .progress {
-  position: relative;
-  height: 22px;
-  background: var(--bg);
-  border-radius: 11px;
-  overflow: hidden;
-  margin-bottom: 8px;
+  position: relative; height: 22px; background: var(--bg);
+  border-radius: 11px; overflow: hidden; margin-bottom: 8px;
 }
 
 .progress-bar {
-  position: absolute;
-  top: 0; left: 0;
-  height: 100%;
+  position: absolute; top: 0; left: 0; height: 100%;
   background: linear-gradient(90deg, var(--accent), #ffd700);
-  transition: width 0.3s ease;
-  width: 0%;
+  transition: width 0.3s ease; width: 0%;
 }
 
 .progress-text {
-  position: absolute;
-  top: 50%; left: 50%;
-  transform: translate(-50%, -50%);
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text);
-  text-shadow: 0 1px 2px rgba(0,0,0,0.9);
-  z-index: 1;
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  font-size: 11px; font-weight: 700; color: var(--text);
+  text-shadow: 0 1px 2px rgba(0,0,0,0.9); z-index: 1;
 }
 
 .state {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--muted);
+  display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
 }
 
 .state .dot {
-  width: 8px; height: 8px;
-  border-radius: 50%;
-  background: var(--muted);
+  width: 8px; height: 8px; border-radius: 50%; background: var(--muted);
 }
 
 .state.running .dot {
@@ -703,103 +579,63 @@ button:disabled { opacity: 0.35; cursor: not-allowed; }
 }
 
 .log-container {
-  background: #000;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  overflow: hidden;
-  margin-top: 10px;
+  background: #000; border-radius: 10px;
+  border: 1px solid var(--border); overflow: hidden;
 }
 
 .log-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 10px;
-  background: var(--card);
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 6px 10px; background: var(--card);
   border-bottom: 1px solid var(--border);
-  font-size: 10px;
-  color: var(--muted);
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.8px;
+  font-size: 10px; color: var(--muted);
+  font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px;
 }
 
 .log-header button {
-  padding: 3px 8px;
-  font-size: 10px;
-  background: transparent;
-  color: var(--muted);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  font-weight: 600;
+  padding: 3px 8px; font-size: 10px; background: transparent;
+  color: var(--muted); border: 1px solid var(--border);
+  border-radius: 4px; font-weight: 600;
 }
 
 .log-header button:hover { color: var(--accent); border-color: var(--accent); }
 
 .log-body {
-  height: 110px;
-  overflow-y: auto;
-  padding: 6px 8px;
+  height: 130px; overflow-y: auto; padding: 6px 8px;
   font: 10px/1.5 ui-monospace, 'SF Mono', Menlo, monospace;
 }
 
-.log-body .entry {
-  display: flex;
-  gap: 6px;
-  padding: 1px 0;
-}
-
+.log-body .entry { display: flex; gap: 6px; padding: 1px 0; }
 .log-body .entry .time { color: #555; flex-shrink: 0; font-size: 9px; }
-
 .log-body .entry.ok .msg    { color: var(--success); }
 .log-body .entry.err .msg   { color: var(--error); }
 .log-body .entry.warn .msg  { color: var(--warning); }
 .log-body .entry.info .msg  { color: #aaa; }
 
 details {
-  background: var(--card);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 8px 12px;
-  font-size: 12px;
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px; font-size: 12px;
 }
 
 details summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-weight: 700;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.8px;
+  cursor: pointer; color: var(--muted); font-weight: 700;
+  font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px;
   user-select: none;
 }
 
 details[open] summary { color: var(--accent); margin-bottom: 8px; }
 
 details pre {
-  background: #000;
-  padding: 8px;
-  border-radius: 6px;
-  font: 10px/1.4 ui-monospace, monospace;
-  color: var(--success);
-  overflow-x: auto;
-  margin: 8px 0 0;
-  max-height: 150px;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
+  background: #000; padding: 8px; border-radius: 6px;
+  font: 10px/1.4 ui-monospace, monospace; color: var(--success);
+  overflow-x: auto; margin: 8px 0 0;
+  max-height: 150px; overflow-y: auto;
+  white-space: pre-wrap; word-break: break-all;
 }
 
 .diag-btn {
-  width: 100%;
-  padding: 6px;
-  font-size: 11px;
-  background: transparent;
-  color: var(--accent);
-  border: 1px solid var(--accent);
-  border-radius: 6px;
-  margin-top: 4px;
-  font-weight: 600;
+  width: 100%; padding: 6px; font-size: 11px; background: transparent;
+  color: var(--accent); border: 1px solid var(--accent);
+  border-radius: 6px; margin-top: 4px; font-weight: 600;
 }
 
 .diag-btn:hover { background: rgba(255, 252, 0, 0.1); }
@@ -813,37 +649,26 @@ const activeTab = async () => (await chrome.tabs.query({ active: true, currentWi
 
 async function send(tabId, msg) {
   try { return await chrome.tabs.sendMessage(tabId, msg); }
-  catch (e) { return { __error: 'Page Snapchat non connectée. Recharge (F5).' }; }
+  catch (e) { return { __error: 'Page Snapchat non connectee. Recharge (F5).' }; }
 }
 
 async function loadConfig() {
   const d = await chrome.storage.local.get(null);
   if (d.target_count) $('target_count').value = d.target_count;
   if (d.target) $('target').value = d.target;
-  if (d.stepMin) $('stepMin').value = d.stepMin;
-  if (d.stepMax) $('stepMax').value = d.stepMax;
-  if (d.cycleMin) $('cycleMin').value = d.cycleMin;
-  if (d.cycleMax) $('cycleMax').value = d.cycleMax;
 }
 
 function collect() {
-  const sMin = Math.max(200, parseInt($('stepMin').value, 10) || 800);
-  const sMax = Math.max(sMin + 50, parseInt($('stepMax').value, 10) || 2000);
-  const cMin = Math.max(1000, parseInt($('cycleMin').value, 10) || 3000);
-  const cMax = Math.max(cMin + 100, parseInt($('cycleMax').value, 10) || 8000);
   return {
     target_count: Math.max(1, parseInt($('target_count').value, 10) || 1),
-    target: ($('target').value || 'SNAPSCORE208808').trim(),
-    stepDelay: [sMin, sMax],
-    cycleDelay: [cMin, cMax],
-    captureTimeout: 15 * 60 * 1000,
-    sel: {}
+    target: ($('target').value || 'snapscore').trim(),
+    stepDelay: [400, 800],
+    cycleDelay: [100, 300],
+    captureTimeout: 15000
   };
 }
 
-function fmtTime(ts) {
-  return new Date(ts).toTimeString().slice(0, 8);
-}
+function fmtTime(ts) { return new Date(ts).toTimeString().slice(0, 8); }
 
 function escapeHtml(str) {
   return String(str).replace(/[&<>"']/g, c => ({
@@ -852,22 +677,18 @@ function escapeHtml(str) {
 }
 
 function render(s) {
-  const sent = s.sent || 0;
-  const target = s.target || 0;
-  const running = !!s.running;
-
+  const sent = s.sent || 0, target = s.target || 0, running = !!s.running;
   const pct = target > 0 ? Math.min(100, (sent / target) * 100) : 0;
   $('progressBar').style.width = pct + '%';
   $('progressText').textContent = sent + ' / ' + target;
 
   const stateEl = $('state');
-  const stateText = $('stateText');
   if (running) {
     stateEl.classList.add('running');
-    stateText.textContent = s.cdpReady ? 'En cours — CDP actif' : 'En cours — capture manuelle';
+    $('stateText').textContent = s.cdpReady ? 'En cours — CDP actif' : 'En cours';
   } else {
     stateEl.classList.remove('running');
-    stateText.textContent = sent > 0 ? 'Terminé' : 'Prêt';
+    $('stateText').textContent = sent > 0 ? 'Terminé' : 'Prêt';
   }
 
   $('start').disabled = running;
@@ -876,11 +697,10 @@ function render(s) {
   const logBox = $('log');
   if (s.log && s.log.length > 0) {
     logBox.innerHTML = s.log.slice(-60).map(l => {
-      const lvl = l.lvl || (l.isErr ? 'err' : 'info');
+      const lvl = l.lvl || 'info';
       return '<div class="entry ' + lvl + '">' +
              '<span class="time">' + fmtTime(l.t) + '</span>' +
-             '<span class="msg">' + escapeHtml(l.msg) + '</span>' +
-             '</div>';
+             '<span class="msg">' + escapeHtml(l.msg) + '</span></div>';
     }).join('');
     logBox.scrollTop = logBox.scrollHeight;
   }
@@ -943,44 +763,46 @@ setInterval(poll, 1000);
 poll();
 `;
 
-FILES['README.md'] = `# Snap Bot v2
+FILES['README.md'] = `# Snap Bot v3
 
 Extension Chrome pour automatiser l'envoi de Snaps sur Snapchat Web.
-Capture automatique via chrome.debugger (CDP).
 
-## Nouveautes v2
-- UI refaite (dark theme propre, accents jaunes Snapchat)
-- Journal clair avec timestamps et couleurs
-- Bouton "Copier" pour recuperer le journal
-- Diagnostic complet (affiche tous les boutons visibles)
-- Detection de capture plus robuste (plusieurs strategies)
-- Erreurs explicites pour chaque etape
+## Flow (valide par l'utilisateur)
+1. CDP click sur le bouton capture (div 52x52 en bas centre) -> x2
+2. Attente de l'apercu
+3. Clic "Envoyer a"
+4. Clic sur "snapscore" dans la liste (deja visible, pas de recherche)
+5. Clic "Envoyer" final
+6. Retour camera -> boucle
+
+## Pas de pause de cycle
+L'utilisateur clique Stop dans l'extension pour arreter.
 
 ## Installation
 1. Decompresse l'archive dans un dossier.
 2. Va sur chrome://extensions
-3. Active "Mode developpeur" (haut droite).
-4. Clique "Charger l'extension non empaquetee" et choisis le dossier snap-bot.
+3. Active "Mode developpeur".
+4. "Charger l'extension non empaquetee" -> choisis le dossier snap-bot.
+5. Supprime l'ancienne version si elle existe.
 
 ## Utilisation
-1. Ouvre https://web.snapchat.com et connecte-toi.
-2. FERME les DevTools (Cmd+Option+J) — sinon CDP ne s'attache pas.
+1. Ouvre https://web.snapchat.com, connecte-toi.
+2. FERME les DevTools (Cmd+Option+J).
 3. Recharge la page (F5).
-4. Clique l'icone de l'extension (epingle en haut a droite).
-5. Destinataire : SNAPSCORE208808 (ou ton compte cible).
+4. Clique l'icone de l'extension.
+5. Ami cible : "snapscore" (deja par defaut).
 6. Nombre de Snaps : 3 pour tester.
 7. Clique Demarrer.
-8. Le bot fait tout : capture (via CDP) -> Envoyer a -> destinataire -> Envoyer -> pause.
+8. Le bot fait tout : capture -> Envoyer a -> snapscore -> Envoyer -> boucle.
+9. Clique Stop quand tu veux arreter.
 
-## Si ca ne marche pas
-- Clique "Copier" dans le journal et colle-moi le contenu
-- Clique "Diagnostic avance" -> "Lancer le diagnostic" et colle-moi le resultat
-- Verifie que les DevTools sont FERMES sur l'onglet Snapchat
+## Diagnostic
+Clique "Diagnostic" dans le popup pour voir si tous les selecteurs sont trouves.
 
 ## Rappels
-- Un ban est definitif. Utilise un compte de test.
-- Ne descends pas les delais trop bas.
-- Fais des sessions separees, pas du 24/7.
+- Un ban est definitif.
+- Teste avec un compte secondaire.
+- Les DevTools doivent etre FERMES pour que CDP fonctionne.
 `;
 
 document.getElementById('manual').innerHTML = Object.keys(FILES).map(n =>
